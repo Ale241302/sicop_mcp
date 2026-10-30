@@ -573,18 +573,39 @@ def sicop_catalogo_campo(tabla: str = "", campo: str = "", limit: int = 0) -> di
 
 
 @mcp.tool()
+def sicop_procedimientos_familia(familia_unspsc: str, mes: str = "", anio: str = "",
+                                 institucion: str = "", limit: int = 0) -> dict:
+    """Licitaciones (carteles) que piden al menos una linea de una familia UNSPSC, por MES
+    REAL de publicacion (FECHA_PUBLICACION, no MES_PUBLICACION). familia_unspsc es el
+    prefijo del codigo: 461816 = calzado de seguridad y proteccion, 432115 = computadoras,
+    251725 = llantas, etc. mes acepta '202610', '2026-10', 'octubre 2026', 'oct 2026'.
+    Devuelve por procedimiento: numero, institucion, fecha, monto estimado, lineas de la
+    familia, lineas totales del cartel y un ejemplo de descripcion. Nivel: captacion.
+    Ej: sicop_procedimientos_familia('461816', mes='octubre 2026')"""
+    inst = ""
+    if institucion:
+        inst, _ = queries._resolver_cedula(institucion, tipos=["INSTITUCION"])
+        inst = inst or institucion
+    return wrap(queries.procedimientos_familia(
+        familia_unspsc, mes=mes or None, anio=anio or None,
+        institucion=inst or None, limit=limit))
+
+
+@mcp.tool()
 def sicop_mes_publicacion(mes: str = "", nro_sicop: str = "", desfasados: bool = False, limit: int = 0) -> dict:
     """Mes de publicacion REAL por procedimiento (derivado de FECHA_PUBLICACION del cartel).
     MES_PUBLICACION de las tablas crudas es el primer zip donde el extractor vio la fila (trampa:
-    ~21% desfasados). Con mes='YYYYMM' devuelve los procedimientos publicados ESE mes (serie temporal
-    correcta); con nro_sicop devuelve el caso; con desfasados=True lista los que no coinciden."""
+    ~21% desfasados). Con mes='YYYYMM' (o 'octubre 2026', '2026-10') devuelve los procedimientos
+    publicados ESE mes (serie temporal correcta); con nro_sicop devuelve el caso; con
+    desfasados=True lista los que no coinciden."""
     from sicop.models import GoldMesPublicacion as M
 
     qs = M.objects.all()
     if nro_sicop:
         qs = qs.filter(NRO_SICOP=nro_sicop)
     if mes:
-        qs = qs.filter(MES_REAL=mes)
+        normalizado = queries._parse_mes(mes)
+        qs = qs.filter(MES_REAL=normalizado) if normalizado else qs.none()
     if desfasados:
         qs = qs.filter(DESFASADO="S")
     return wrap(list(qs.order_by("NRO_SICOP")[:limit or None]))
@@ -989,11 +1010,11 @@ def sicop_diagnostico() -> dict:
         from sicop.models import CtlRetencion
         ult = CtlRetencion.objects.order_by("-id").values(
             "anio", "dry_run", "total_filas", "estado", "creado_en").first()
-        # proximo 1-ene: si estamos despues del 1-ene, el proximo es el anio
-        # siguiente; el borrado usa (anio_del_1ene - 7).
+        # proximo 1-ene: si ya pasamos enero, el proximo es el anio siguiente;
+        # el borrado usa (anio_del_1ene - 7). Igual que tasks.retencion_anual.
         from datetime import datetime as _dt
         hoy = _dt.now()
-        anio_del_1ene = hoy.year if hoy.month >= 2 else hoy.year - 1
+        anio_del_1ene = hoy.year + 1 if hoy.month >= 2 else hoy.year
         retencion = {
             "ultimo": ult,
             "proximo_anio_a_borrar": anio_del_1ene - 7,

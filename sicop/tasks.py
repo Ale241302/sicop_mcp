@@ -43,10 +43,40 @@ def load_all(self, force=False, only=None, gold=True, core=True):
 
 @shared_task(bind=True, name="sicop.ciclo_diario")
 def ciclo_diario(self, corrida=None):
-    """El ciclo de las 00:00 CR (dom-vie): vigilancia + consolidar + senales + cola + gold."""
+    """El ciclo de las 02:00 CR (dom-vie): vigilancia + consolidar + senales + cola + gold."""
     from .ciclo import ciclo_diario as run
 
     return run(corrida=corrida, reprocesar=True, gold=True)
+
+
+@shared_task(bind=True, name="sicop.watchdog_colgadas")
+def watchdog_colgadas(self, horas=6):
+    """Cierra corridas EN_CURSO que ya no tienen proceso detras.
+
+    Por que existe: el worker de celery puede morir a mitad del extractor (el
+    kernel lo mato por OOM el 2026-10-28 06:04 y el 2026-10-30 06:04). La fila
+    queda EN_CURSO para siempre, porque el autocorregir es el ultimo paso del
+    ciclo y no puede correr dentro de la corrida que se colgo: la cerraba el
+    ciclo del dia siguiente, 24 h despues. Este task corre por beat cada 20 min
+    desde otro contenedor y solo toca corridas mas viejas que el ciclo mas largo
+    legitimo (6 h), asi no marca FALLIDA a un ciclo que va lento de verdad.
+    """
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from .models import CtlCorrida
+
+    limite = timezone.now() - timedelta(hours=horas)
+    viejas = list(
+        CtlCorrida.objects.filter(ESTADO="EN_CURSO", INICIADO_EN__lt=limite)
+        .values_list("CORRIDA_ID", flat=True)
+    )
+    for cid in viejas:
+        CtlCorrida.objects.filter(CORRIDA_ID=cid, ESTADO="EN_CURSO").update(
+            ESTADO="FALLIDA", CERRADO_EN=timezone.now(),
+            NOTAS=f"auto: EN_CURSO >{horas} h, cerrada por watchdog")
+    return {"cerradas": viejas, "horas": horas}
 
 
 @shared_task(bind=True, name="sicop.vigilancia_reescritura")

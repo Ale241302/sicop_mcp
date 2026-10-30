@@ -164,10 +164,12 @@ def resolver(texto, limit=5, tipos=None):
     # 1) alias o nombre exactos (normalizado)
     r = qs.filter(nombre_norm=t_norm).values("tipo", "cedula", "nombre").first()
     if not r:
-        r = (qs.extra(
-            where=["%s = ANY(alias_norm)"],
-            params=[t_norm],
-        ).values("tipo", "cedula", "nombre").first())
+        # alias_norm es JSONB (lista), no un array de postgres: usar contencion
+        # (@>). Con "%s = ANY(alias_norm)" postgres lanzaba
+        # "op ANY/ALL (array) requires array on right side" y tumbaba TODA
+        # resolucion por texto libre.
+        r = qs.filter(alias_norm__contains=[t_norm]).values(
+            "tipo", "cedula", "nombre").first()
     if r:
         return [{"tipo": r["tipo"], "cedula": r["cedula"],
                  "nombre": r["nombre"], "score": 1.0, "via": "alias"}]
@@ -181,11 +183,13 @@ def resolver(texto, limit=5, tipos=None):
         order_by=["-score"],
     ).values("tipo", "cedula", "nombre", "score")[:limit or None])
 
-    # 3) ampliar con similitud sobre alias_norm (unnest)
+    # 3) ampliar con similitud sobre alias_norm (jsonb -> texto)
     rows2 = list(qs.extra(
-        select={"score": "(SELECT max(similarity(a, %s)) FROM unnest(alias_norm) a)"},
+        select={"score": "(SELECT max(similarity(a, %s)) "
+                         "FROM jsonb_array_elements_text(alias_norm) a)"},
         select_params=[t_norm],
-        where=["EXISTS (SELECT 1 FROM unnest(alias_norm) a WHERE similarity(a, %s) >= 0.35)"],
+        where=["EXISTS (SELECT 1 FROM jsonb_array_elements_text(alias_norm) a "
+               "WHERE similarity(a, %s) >= 0.35)"],
         params=[t_norm],
     ).values("tipo", "cedula", "nombre", "score").order_by("-score")[:limit or None])
     seen = {(r["tipo"], r["cedula"]) for r in rows}
@@ -221,7 +225,7 @@ def resumen():
     inmediata del planner) en vez de count() sobre tablas gigantes."""
     from django.core.cache import cache
 
-    clave = "sicop:resumen:v1"
+    clave = "sicop:resumen:v2"
     try:
         cached = cache.get(clave)
         if cached:
@@ -262,10 +266,14 @@ def resumen():
         "total_tablas": len(counts),
         "tablas": {k: v for k, v in sorted(counts.items())},
     }
-    try:
-        cache.set(clave, out, 6 * 3600)
-    except Exception:  # noqa: BLE001
-        pass
+    # NO cachear un resultado vacio: si la consulta a pg_class fallo (conexion
+    # rota, tabla en mantenimiento), el null se quedaba cacheado 6 h y todas las
+    # llamadas siguientes veian 43 tablas en null. Mejor recalcular siempre.
+    if counts and all(v is not None for v in counts.values()):
+        try:
+            cache.set(clave, out, 6 * 3600)
+        except Exception:  # noqa: BLE001
+            pass
     return out
 
 
@@ -1403,6 +1411,18 @@ _STOP_QUERY_WORDS = {
     "algunas", "algunos", "asi", "entonces", "pues", "tambien", "igual",
     "ahora", "recien", "hoy", "ayer", "pasado", "proximo", "siguiente",
     "mismo", "misma", "cualquier", "ninguna", "ninguno", "varias", "varios",
+    # meses: son periodo, no producto (si no, "calzado en octubre" busca la
+    # palabra 'octubre' dentro de DESC_LINEA y devuelve 0)
+    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+    "setiembre", "septiembre", "octubre", "noviembre", "diciembre",
+    "ene", "feb", "abr", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+    "mes", "meses",
+    # conjugaciones de convocatoria/participacion
+    "convoco", "convocaron", "convocadas", "convocados", "convocado",
+    "convocada", "convocatoria", "convocatorias", "licitadas", "licitados",
+    "licitado", "licitada", "sacaron", "salieron", "abrieron", "publicaron",
+    "pidio", "pidieron", "solicito", "solicitaron", "requirio", "necesito",
+    "necesitaron", "hubo", "hubieron", "existen", "existieron",
 }
 
 _INTENCIONES = [
@@ -1561,6 +1581,13 @@ def _clasificar_intencion(texto, ner=None):
                                      "ha hecho", "ha ganado", "ha ganan", "negocio de"))
     if es_conteo and (ner.get("entidad") or ner.get("cedulas")):
         return "FICHA_PROVEEDOR"
+    # preguntas de conocimiento -> KB, aunque mencionen 'carteles' u otra palabra
+    # de la busqueda de licitaciones ('que dice la normativa sobre carteles
+    # objetados' caia en BUSCAR_LICITACION y devolvia 0 procedimientos).
+    if any(k in t for k in ("normativa", "reglamento", "que significa",
+                            "como funciona", "definicion de", "ley de",
+                            "la ley ", "que dice la ley")):
+        return "KB"
     # 'busca/la licitacion de X' sin entidad de procedimiento puntual -> busqueda
     # por producto/institucion, salvo que sea 'cuantas licitaciones' (ficha).
     if score >= 1 and nombre == "BUSCAR_LICITACION":
@@ -1795,6 +1822,66 @@ def _termino_producto(texto, ner):
     return " ".join(palabras)
 
 
+_MESES_NOMBRE = {
+    "enero": "01", "febrero": "02", "marzo": "03", "abril": "04",
+    "mayo": "05", "junio": "06", "julio": "07", "agosto": "08",
+    "setiembre": "09", "septiembre": "09", "octubre": "10",
+    "noviembre": "11", "diciembre": "12",
+}
+_MESES_ABREV = {
+    "ene": "01", "feb": "02", "mar": "03", "abr": "04", "may": "05",
+    "jun": "06", "jul": "07", "ago": "08", "set": "09", "sep": "09",
+    "oct": "10", "nov": "11", "dic": "12",
+}
+
+
+def _parse_mes(texto):
+    """Normaliza un mes a 'AAAAMM'. Acepta 202610, 2026-10, 2026/10, '2026 10',
+    'octubre 2026', 'oct 2026', 'octubre del 2026' y 'octubre' (anio de la base).
+    Devuelve None si no hay mes reconocible."""
+    import re
+
+    if not texto:
+        return None
+    t = f_norm_py(texto)
+    m = re.search(r"\b(20\d{2})[-/ ]?(0[1-9]|1[0-2])\b", t)
+    if m:
+        return m.group(1) + m.group(2)
+    m = re.search(r"\b(20\d{2})(0[1-9]|1[0-2])\b", t)
+    if m:
+        return m.group(1) + m.group(2)
+    num = None
+    for nombre, mm in _MESES_NOMBRE.items():
+        if re.search(rf"\b{nombre}\b", t):
+            num = mm
+            break
+    if num is None:
+        for abrev, mm in _MESES_ABREV.items():
+            if re.search(rf"\b{abrev}\b", t):
+                num = mm
+                break
+    if num is None:
+        return None
+    anio = re.search(r"\b(20\d{2})\b", t)
+    if anio:
+        return anio.group(1) + num
+    # sin anio: el mes mas reciente de ese numero que exista en la base
+    from .models import GoldMesPublicacion
+
+    fila = (GoldMesPublicacion.objects.filter(MES_REAL__endswith=num)
+            .order_by("-MES_REAL").values_list("MES_REAL", flat=True).first())
+    return fila or None
+
+
+def _periodo_consulta(texto):
+    """(mes AAAAMM o None, anio o None) que pide la pregunta."""
+    mes = _parse_mes(texto)
+    anio = mes[:4] if mes else None
+    if not anio:
+        anio = _anio_consulta(texto, {})
+    return mes, anio
+
+
 def _anio_consulta(texto, ner):
     """Detecta el anio de la consulta: un 20XX explicito o 'este anio' -> anio
     actual (derivado de la maxima MES_PUBLICACION)."""
@@ -1817,7 +1904,7 @@ def _anio_consulta(texto, ner):
 
 
 def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
-                          anio=None, limit=0):
+                          anio=None, mes=None, limit=0):
     """Busca licitaciones/procedimientos por institucion + termino de producto
     (calzado, UPS, etc.) y/o por proveedor participante. Cruza sicop_carteles
     (quien compro) con fact_requerimiento (lo que se pidio, DESC_LINEA) y con
@@ -1838,6 +1925,9 @@ def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
         else:
             prov_ced = None
         termino = f_norm_py(termino or "").strip() or None
+        mes = _parse_mes(mes) if mes else None
+        if mes:
+            anio = mes[:4]
         anio = anio or None
         if anio and not anio.isdigit():
             anio = None
@@ -1918,6 +2008,10 @@ def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
                 FROM sicop_carteles c
                 WHERE (%s::text IS NULL OR c."CEDULA_INSTITUCION" = %s)
                   AND (%s::text IS NULL OR left(c."MES_PUBLICACION", 4) = %s)
+                  AND (%s::text IS NULL OR COALESCE(
+                         (SELECT m."MES_REAL" FROM gold_mes_publicacion m
+                           WHERE m."NRO_SICOP" = c."NRO_SICOP"),
+                         c."MES_PUBLICACION") = %s)
                   {sel_prov}
                 ORDER BY c."MES_PUBLICACION" DESC, c."NRO_SICOP" DESC
             ),
@@ -1990,7 +2084,7 @@ def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
         #   proc where_term:    termino, luego params_rm otra vez (cond_r2)  [si grupos]
         #   proc where_prov:    prov, prov
         #   limit
-        params = [inst_ced, inst_ced, anio, anio]
+        params = [inst_ced, inst_ced, anio, anio, mes, mes]
         if prov_ced:
             params += [prov_ced]
         if grupos:
@@ -2029,6 +2123,138 @@ def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
     return out
 
 
+def _familia_desde_termino(termino):
+    """Mapea un termino de producto ('calzado seguridad') a la familia UNSPSC
+    (6 digitos) mas frecuente en el catalogo. Devuelve None si no hay evidencia
+    suficiente (menos de 3 productos): en ese caso NO se inventa una familia.
+
+    Esto es lo que faltaba: el cartel dice "BOTA DE SEGURIDAD" y la consulta
+    decia "calzado de seguridad"; buscar por texto deja fuera todo lo que usa
+    otra palabra. La familia UNSPSC es el identificador estable.
+    """
+    from django.db import connection
+
+    palabras = [w for w in f_norm_py(termino or "").split() if len(w) >= 4]
+    if not palabras:
+        return None
+    try:
+        with connection.cursor() as cur:
+            cond = " AND ".join(["f_norm(\"DESCRIPCION\") LIKE %s"] * len(palabras))
+            cur.execute(
+                "SELECT left(\"FAMILIA_UNSPSC\", 6) AS fam, count(*) AS n "
+                "FROM gold_catalogo_productos "
+                f"WHERE {cond} AND \"FAMILIA_UNSPSC\" IS NOT NULL "
+                "GROUP BY 1 ORDER BY n DESC LIMIT 1",
+                [f"%{w}%" for w in palabras],
+            )
+            fila = cur.fetchone()
+    except Exception:  # noqa: BLE001
+        return None
+    if not fila or fila[1] < 3:
+        return None
+    return str(fila[0])
+
+
+def procedimientos_familia(familia_unspsc, mes=None, anio=None, institucion=None,
+                           limit=0):
+    """Licitaciones (cartel) que incluyen al menos una linea de la familia
+    UNSPSC, con el mes de publicacion REAL (gold_mes_publicacion) y no
+    MES_PUBLICACION (que es el zip donde se vio la fila por primera vez).
+
+    familia_unspsc: prefijo de CODIGO_CL (4, 6 u 8 digitos; 461816 = calzado de
+    proteccion). mes: 'AAAAMM' o texto ('octubre 2026'). Nivel: captacion.
+    """
+    from django.db import connection
+
+    out = {"familia_unspsc": familia_unspsc, "procedimientos": [],
+           "sobre": sobre("captacion (cartel: lo que se pidio)",
+                          None, extra=["mes de publicacion REAL (FECHA_PUBLICACION)",
+                                       "un cartel puede estar publicado sin adjudicacion aun"])}
+    try:
+        fam = str(familia_unspsc or "").strip()
+        if not fam.isdigit() or len(fam) < 4:
+            out["error"] = "familia_unspsc debe ser el prefijo UNSPSC (ej 461816)"
+            return out
+        mes = _parse_mes(mes) if mes else None
+        if mes:
+            anio = mes[:4]
+        anio = str(anio) if anio and str(anio).isdigit() else None
+        inst_ced = (institucion.get("cedula") if isinstance(institucion, dict)
+                    else (str(institucion) if institucion else None))
+        lim = int(limit) if limit and int(limit) > 0 else None
+
+        sql = """
+            WITH fam AS (
+                SELECT "NRO_SICOP" AS nro,
+                       count(DISTINCT "NUMERO_LINEA") AS lineas_familia,
+                       string_agg(DISTINCT left("DESC_LINEA", 130), ' | ') AS ejemplo
+                FROM fact_requerimiento
+                WHERE left("CODIGO_CL", %s) = %s
+                GROUP BY 1
+            ), tot AS (
+                SELECT "NRO_SICOP" AS nro,
+                       count(DISTINCT "NUMERO_LINEA") AS lineas_totales
+                FROM fact_requerimiento
+                GROUP BY 1
+            ), inst AS (
+                SELECT DISTINCT ON ("CEDULA") "CEDULA", "NOMBRE_INSTITUCION"
+                FROM sicop_instituciones
+            )
+            SELECT c."NRO_SICOP" AS nro_sicop,
+                   c."NRO_PROCEDIMIENTO" AS nro_proc,
+                   c."TIPO_PROCEDIMIENTO" AS tipo,
+                   c."FECHA_PUBLICACION" AS fecha_pub,
+                   c."MONTO_EST" AS monto_est,
+                   COALESCE(m."MES_REAL", c."MES_PUBLICACION") AS mes,
+                   i."NOMBRE_INSTITUCION" AS institucion,
+                   f.lineas_familia, t.lineas_totales, f.ejemplo
+            FROM fam f
+            JOIN sicop_carteles c ON c."NRO_SICOP" = f.nro
+            JOIN tot t ON t.nro = c."NRO_SICOP"
+            LEFT JOIN gold_mes_publicacion m ON m."NRO_SICOP" = c."NRO_SICOP"
+            LEFT JOIN inst i ON i."CEDULA" = c."CEDULA_INSTITUCION"
+            WHERE (%s::text IS NULL
+                   OR COALESCE(m."MES_REAL", c."MES_PUBLICACION") = %s)
+              AND (%s::text IS NULL
+                   OR left(COALESCE(m."MES_REAL", c."MES_PUBLICACION"), 4) = %s)
+              AND (%s::text IS NULL OR c."CEDULA_INSTITUCION" = %s)
+            ORDER BY c."FECHA_PUBLICACION" DESC, c."NRO_SICOP"
+        """
+        params = [len(fam), fam, mes, mes, anio, anio, inst_ced, inst_ced]
+        if lim:
+            sql += " LIMIT %s"
+            params.append(lim)
+        with connection.cursor() as cur:
+            cur.execute(sql, params)
+            cols = [c[0] for c in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+
+        labels = resolver_procedimientos([r["nro_sicop"] for r in rows])
+        seen, uniq = set(), []
+        for r in rows:
+            if r["nro_sicop"] in seen:
+                continue
+            seen.add(r["nro_sicop"])
+            lab = labels.get(r["nro_sicop"]) or {}
+            r["NRO_SICOP"] = r["nro_sicop"]
+            r["NRO_PROCEDIMIENTO"] = r["nro_proc"]
+            r["PROCEDIMIENTO_LABEL"] = lab.get("PROCEDIMIENTO_LABEL") or r["nro_proc"]
+            r["MES_REAL"] = r["mes"]
+            r["LINEAS_FAMILIA"] = r["lineas_familia"]
+            r["LINEAS_TOTALES"] = r["lineas_totales"]
+            for k in ("nro_sicop", "nro_proc", "mes", "lineas_familia",
+                      "lineas_totales"):
+                r.pop(k, None)
+            uniq.append(r)
+        out["procedimientos"] = to_plain(uniq)
+        out["total"] = len(uniq)
+        if mes:
+            out["mes_real"] = mes
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
 def preguntar(pregunta):
     """FASE E: router de lenguaje natural. Clasifica la intencion, extrae
     entidades y responde con la tool gold correcta, declarando nivel de medicion
@@ -2039,6 +2265,14 @@ def preguntar(pregunta):
 
     ner = _ner(texto)
     intencion = _clasificar_intencion(texto, ner)
+    mes, anio = _periodo_consulta(texto)
+    termino = _termino_producto(texto, ner)
+    familia = _familia_desde_termino(termino) if termino else None
+    # "que calzado de seguridad se pidio en octubre" caia en MERCADO (estructura
+    # del mercado). Si hay mes explicito y el termino resuelve a una familia, lo
+    # que se pide es la lista de procedimientos de ese mes, no el mercado.
+    if intencion == "MERCADO" and mes and familia and not ner.get("nro_sicop"):
+        intencion = "BUSCAR_LICITACION"
 
     # --- resolver segun intencion ---
     respuesta = {"intencion": intencion, "entidades": ner}
@@ -2062,17 +2296,23 @@ def preguntar(pregunta):
             # busqueda de licitaciones por institucion + producto y/o proveedor.
             # Si hay PROVEEDOR (ej 'donde ofertó Sondel'), el termino de producto
             # sobra: sicop busca por las ofertas del proveedor (EXISTS fact_oferta).
-            # Pasar el termino ruidoso (typos de 'licitaciones/participado') aqui
-            # rompe la busqueda (0 resultados) -> se descarta.
-            termino = _termino_producto(texto, ner)
             if ner.get("proveedor"):
                 termino = None
-            respuesta["datos"] = procedimientos_buscar(
-                institucion=ner.get("institucion"),
-                proveedor=ner.get("proveedor"),
-                termino=termino,
-                anio=_anio_consulta(texto, ner),
-            )
+            if familia:
+                # camino preciso: por familia UNSPSC + mes real de publicacion
+                respuesta["datos"] = procedimientos_familia(
+                    familia, mes=mes, anio=anio,
+                    institucion=ner.get("institucion"), limit=0)
+                respuesta["familia_unspsc"] = familia
+                respuesta["mes_real"] = mes
+            else:
+                respuesta["datos"] = procedimientos_buscar(
+                    institucion=ner.get("institucion"),
+                    proveedor=ner.get("proveedor"),
+                    termino=termino,
+                    anio=anio,
+                    mes=mes,
+                )
         elif intencion in ("KB", "GENERAL"):
             respuesta["datos"] = kb_buscar(texto, limit=3)
         elif intencion == "SPECS":
@@ -2099,7 +2339,7 @@ def _nivel_medicion(intencion):
     if intencion == "MERCADO":
         return "captacion (adjudicaciones)"
     if intencion == "BUSCAR_LICITACION":
-        return "captacion (cartel: lo que se pidio, MES_PUBLICACION)"
+        return "captacion (cartel: lo que se pidio, mes real de publicacion)"
     if intencion in ("PRECIO", "SPECS"):
         return "oferta (precios ofertados)"
     return "no aplica (conocimiento/regla)"

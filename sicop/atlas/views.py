@@ -108,6 +108,22 @@ def _ctx_huecos_mes(notables=12):
     }
 
 
+def _corridas_visibles(n):
+    """Corridas para el panel: oculta las DESCARTADA.
+
+    Una corrida DESCARTADA murio sin publicar (p.ej. el kernel mato al worker
+    por OOM) y ya fue reemplazada por otra completa. La fila NO se borra: queda
+    en ctl_corrida como auditoria, solo se saca del listado para que el panel no
+    muestre corridas fantasma que no aportan nada al dato servido.
+    """
+    from sicop.models import CtlCorrida
+
+    return list(
+        CtlCorrida.objects.exclude(ESTADO="DESCARTADA")
+        .order_by("-INICIADO_EN")[:n]
+    )
+
+
 def index(request):
     from sicop.models import CtlTest, CtlDeriva, Senal, CtlCorrida
 
@@ -119,7 +135,7 @@ def index(request):
     }
 
     tests = list(CtlTest.objects.order_by("-id")[:8])
-    corridas = list(CtlCorrida.objects.order_by("-INICIADO_EN")[:6])
+    corridas = _corridas_visibles(6)
     senales = list(Senal.objects.order_by("-fecha")[:8])
     from django.utils import timezone
 
@@ -246,7 +262,7 @@ def calidad(request):
                               VigilanciaCheck, CorridaPaso)
 
     tests = list(CtlTest.objects.order_by("-id")[:50])
-    corridas = list(CtlCorrida.objects.order_by("-INICIADO_EN")[:20])
+    corridas = _corridas_visibles(20)
     pasos = list(CorridaPaso.objects.order_by("-id")[:60])
     fails = sum(1 for t in tests if t.RESULTADO == "FAIL")
     n_pass = len(tests) - fails

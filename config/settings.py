@@ -133,31 +133,50 @@ CELERY_TIMEZONE = "America/Costa_Rica"
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 7200}  # 2h
 
-# ---- FASE 2: ciclo diario 00:00 CR (domingo-viernes) + vigilancia ----
-# El ciclo corre UNA vez al dia a las 00:00 hora CR, de domingo a viernes
+# Reciclar el proceso hijo despues de CADA tarea. El hijo de celery no devuelve
+# al SO la memoria que pidio (gold/derivadas y los gates dejan el RSS en GB), y
+# en un host de 31 GB compartido con otros stacks el kernel terminaba matando al
+# worker a mitad del ciclo (OOM 2026-10-28 06:04 y 2026-10-30 06:04, justo en el
+# extractor): la corrida quedaba EN_CURSO sin proceso y sin fila de error.
+CELERY_WORKER_MAX_TASKS_PER_CHILD = 1
+
+# ---- FASE 2: ciclo diario 02:00 CR (domingo-viernes) + vigilancia ----
+# El ciclo corre UNA vez al dia a las 02:00 hora CR, de domingo a viernes
 # (NO sabado). Es la unica ventana en que puede dispararse la re-extraccion
-# pesada (sicop_loop.py --pesados, 4-6 h, ~38% CPU) cuando la fuente reescribe
-# un mes: a esa hora nadie usa el sistema y el CPU queda libre el resto del dia.
+# pesada (sicop_loop.py --pesados, ~38% CPU) cuando la fuente reescribe un mes:
+# a esa hora nadie usa el sistema y el CPU queda libre el resto del dia.
+# Antes era 00:00 y sync_capas corria 00:20, o sea EN PARALELO con el ciclo: los
+# dos picos juntos (extractor 6,6 GB + grafo) terminaron en OOM del worker
+# (2026-10-28 y 2026-10-30, 06:04 UTC). Ahora van separados.
 from celery.schedules import crontab
 
 DIAS_CR = (0, 1, 2, 3, 4, 5)  # cron: 0=domingo ... 5=viernes (6=sabado, excluido)
 
 CELERY_BEAT_SCHEDULE = {
-    "ciclo-diario-00-00": {
+    "ciclo-diario-02-00": {
         "task": "sicop.ciclo_diario",
-        "schedule": crontab(day_of_week=DIAS_CR, hour=0, minute=0),
+        "schedule": crontab(day_of_week=DIAS_CR, hour=2, minute=0),
     },
-    "vigilancia-reescritura-00-05": {
+    "vigilancia-reescritura-02-05": {
         "task": "sicop.vigilancia_reescritura",
-        "schedule": crontab(day_of_week=DIAS_CR, hour=0, minute=5),
+        "schedule": crontab(day_of_week=DIAS_CR, hour=2, minute=5),
     },
-    "consolidar-resultados-00-15": {
+    # Watchdog independiente del ciclo: si el worker muere a mitad (OOM), la
+    # corrida queda EN_CURSO y el autocorregir -que es el ULTIMO paso del ciclo-
+    # no puede correr. Este task corre cada 20 min por beat (contenedor propio,
+    # 5 MB) y cierra lo que lleva mas de 6 h sin avanzar.
+    "watchdog-colgadas": {
+        "task": "sicop.watchdog_colgadas",
+        "schedule": crontab(minute="*/20"),
+    },
+    "consolidar-resultados-02-15": {
         "task": "sicop.consolidar_resultados",
-        "schedule": crontab(day_of_week=DIAS_CR, hour=0, minute=15),
+        "schedule": crontab(day_of_week=DIAS_CR, hour=2, minute=15),
     },
-    "sync-capas-00-20": {
+    # Despues del ciclo (que termina ~03:40): nunca en paralelo con el extractor.
+    "sync-capas-05-00": {
         "task": "sicop.sync_capas",
-        "schedule": crontab(day_of_week=DIAS_CR, hour=0, minute=20),
+        "schedule": crontab(day_of_week=DIAS_CR, hour=5, minute=0),
     },
     "retencion-anual-01-01": {
         "task": "sicop.retencion_anual",

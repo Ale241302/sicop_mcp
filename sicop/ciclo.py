@@ -1,6 +1,6 @@
-"""Ciclo diario (plan FASE 2.4.2): 00:00 CR descarga+delta+senales+cola, gold y gates.
+"""Ciclo diario (plan FASE 2.4.2): 02:00 CR descarga+delta+senales+cola, gold y gates.
 
-Horario: una sola corrida al dia a las 00:00 hora CR, de domingo a viernes
+Horario: una sola corrida al dia a las 02:00 hora CR, de domingo a viernes
 (horario muerto: nadie usa el sistema y el CPU queda libre el resto del dia).
 El ZIP que procesa es el que la fuente publico ayer a las 08:00.
 
@@ -23,6 +23,12 @@ from . import autocorregir, control, resultado, senales, sellos, vigilancia
 from .models import CorridaPaso, Senal
 
 logger = logging.getLogger(__name__)
+
+# Tope duro del extractor. Un extractor normal tarda ~9 min por anio con
+# --months; 60 min da 6x de margen. Sin este tope, un extractor trabado deja la
+# corrida EN_CURSO para siempre: el 28/10 y el 30/10 se colgaron dentro de
+# extractor_2026_09,10 y nadie lo noto hasta la corrida del dia siguiente.
+EXTRACTOR_TIMEOUT_S = int(os.environ.get("SICOP_EXTRACTOR_TIMEOUT_S", "3600"))
 
 
 def _corrida_id(prefix="diario"):
@@ -60,7 +66,19 @@ def _paso(corrida, paso, fn, detalle_ok=None, detalle_err=None):
 
 
 def _run(cmd, cwd):
-    r = subprocess.run(cmd, cwd=cwd)
+    """Corre un subprocess con tope duro de tiempo.
+
+    subprocess.run(timeout=...) mata el hijo y relanza TimeoutExpired, que _paso
+    registra como ERROR del paso. Sin timeout el proceso puede quedar vivo horas
+    y la corrida EN_CURSO sin avisar (el watchdog tambien es un paso del ciclo,
+    asi que no puede rescatar a la corrida que lo contiene).
+    """
+    try:
+        r = subprocess.run(cmd, cwd=cwd, timeout=EXTRACTOR_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        print(f"  subprocess TIMEOUT {EXTRACTOR_TIMEOUT_S}s: {' '.join(cmd)}",
+              flush=True)
+        raise
     if r.returncode != 0:
         print(f"  subprocess ERROR {r.returncode}: {' '.join(cmd)}", flush=True)
     return r.returncode
@@ -115,6 +133,7 @@ def ciclo_diario(corrida=None, reprocesar=True, gold=True):
         for m in cambios:
             senales.emitir_cambio_fuente(corrida, m)
             por_anio[m[:4]].append(m[4:])
+        anios_ok = set()  # anios cuyo extractor termino bien (rc=0)
         for y, mms in sorted(por_anio.items()):
             meses_arg = ",".join(sorted(set(mms)))
             # sembrar la base COMPLETA del anio en recuperacion: si no, el
@@ -133,6 +152,15 @@ def ciclo_diario(corrida=None, reprocesar=True, gold=True):
                        detalle_ok=lambda r, y=y, meses_arg=meses_arg:
                            f"anio {y} meses {meses_arg} re-extraidos rc={r}",
                        detalle_err=lambda e, y=y: f"extractor {y}: {e}")
+            # rc != 0 o None (timeout/excepcion) = el anio NO se reproceso: si se
+            # recargara, silver quedaria con el mes viejo y la senal de
+            # reescritura se marcaria ATENDIDA sin haber ingerido el dato nuevo.
+            if rc == 0:
+                anios_ok.add(y)
+            else:
+                print(f"  extractor {y} no re-extrajo (rc={rc}): "
+                      f"se omite recarga/bronce de {sorted(m for m in cambios if m[:4] == y)}",
+                      flush=True)
         # Cuarentena del extractor -> base (antes quedaba solo en disco).
         qdir = os.path.join(out, "_cuarentena")
         _paso(corrida, "cuarentena",
@@ -153,7 +181,7 @@ def ciclo_diario(corrida=None, reprocesar=True, gold=True):
                   flush=True)
 
         # recargar a Postgres el/los anio(s) afectado(s)
-        for y in ([] if sello_roto else sorted({m[:4] for m in cambios})):
+        for y in ([] if sello_roto else sorted(anios_ok)):
             def _recargar(y=y):
                 return loader.recargar_anio_afectado(
                     out, settings.SICOP_DATA_DIR, y, corrida=corrida,
@@ -163,24 +191,27 @@ def ciclo_diario(corrida=None, reprocesar=True, gold=True):
                       detalle_err=lambda e: f"recarga {y}: {e}")
             if r:
                 recargados.append(r)
-        # bronze + atender senal + silver: SOLO si el sello no se rompio (si no,
-        # el mes no se reproceso y marcarlo ATENDIDO ocultaria la reescritura).
-        if not sello_roto:
+        # bronze + atender senal + silver: SOLO si el sello no se rompio y el
+        # anio se re-extrajo (si no, el mes no se reproceso y marcarlo ATENDIDO
+        # ocultaria la reescritura).
+        if not sello_roto and anios_ok:
             # bronze: nuevo snapshot inmutable SOLO de los meses cambiados (append-only)
             def _broncear():
                 total = 0
-                for y in sorted({m[:4] for m in cambios}):
+                for y in sorted(anios_ok):
                     meses_cambio = {m for m in cambios if m[:4] == y}
                     for setn in bronze.BRONZE_SETS:
                         p = os.path.join(out, f"{setn}_{y}.csv")
                         if os.path.exists(p) and os.path.getsize(p) > 1000:
                             total += bronze.construir(setn, p, corrida, meses=meses_cambio)
                 return total
+            meses_ok = sorted(m for m in cambios if m[:4] in anios_ok)
             _paso(corrida, "broncear", _broncear,
-                  detalle_ok=lambda t: f"+{t} filas (meses {sorted(cambios)})")
+                  detalle_ok=lambda t: f"+{t} filas (meses {meses_ok})")
             # el mes ya se reproceso (recarga+bronce): la senal de reescritura queda ATENDIDA
             for m in cambios:
-                senales.atender_cambio_fuente(m, corrida)
+                if m[:4] in anios_ok:
+                    senales.atender_cambio_fuente(m, corrida)
             if any(r.get("copiados") for r in recargados):
                 _paso(corrida, "silver",
                       lambda: silver.build_all(corrida),

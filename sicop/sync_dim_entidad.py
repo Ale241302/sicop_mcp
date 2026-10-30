@@ -20,8 +20,8 @@ from django.db import connection
 def _upsert(tipo, tabla, col_ced, col_nombre):
     """Inserta/actualiza entidades de `tabla` en dim_entidad para el tipo dado."""
     sql = f"""
-    INSERT INTO dim_entidad (tipo, cedula, nombre, nombre_norm, activo)
-    SELECT '{tipo}', ced, nombre, f_norm(nombre), true FROM (
+    INSERT INTO dim_entidad (tipo, cedula, nombre, nombre_norm, alias, alias_norm, activo)
+    SELECT '{tipo}', ced, nombre, f_norm(nombre), '[]'::jsonb, '[]'::jsonb, true FROM (
       SELECT "{col_ced}" AS ced, "{col_nombre}" AS nombre,
              ROW_NUMBER() OVER (PARTITION BY "{col_ced}" ORDER BY count(*) DESC, min("{col_nombre}")) AS rn
       FROM {tabla}
@@ -41,7 +41,9 @@ def run(full=False):
     if full:
         with connection.cursor() as cur:
             # no tocar alias manuales: solo marca inactivo lo que no aparece ya
-            cur.execute("UPDATE dim_entidad SET activo=false WHERE alias_norm='{}' OR alias_norm IS NULL")
+            # alias_norm es JSONB: comparar con jsonb_array_length, no con '{}'
+            cur.execute("UPDATE dim_entidad SET activo=false "
+                        "WHERE alias_norm IS NULL OR jsonb_array_length(alias_norm)=0")
     n1 = _upsert("PROVEEDOR", "sicop_proveedores", "CEDULA_PROVEEDOR", "NOMBRE_PROVEEDOR")
     n2 = _upsert("INSTITUCION", "sicop_instituciones", "CEDULA", "NOMBRE_INSTITUCION")
     print(f"dim_entidad: +{n1} proveedores, +{n2} instituciones")

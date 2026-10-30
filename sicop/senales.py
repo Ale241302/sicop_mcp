@@ -114,7 +114,12 @@ def generar_senales(corrida, dias=14, path=None):
         from .models import SicopSancionesRegistro
         for s in list(SicopSancionesRegistro.objects.exclude(fecha_registro__isnull=True)
                       .filter(fecha_registro__gte=corte)[:20]):
-            _emit(corrida, "sancion_nueva", "alta", s.NO_RESOLUCION or s.MES_PUBLICACION or "", None,
+            # NO_RESOLUCION es lo unico que trae el registro de sanciones; si
+            # viene vacio la senal queda sin numero (el mes no es un
+            # procedimiento). Ojo: no usar MES_PUBLICACION aca, ese campo no
+            # existe en SicopSancionesRegistro -> AttributeError que tumba TODA
+            # la generacion de senales del dia.
+            _emit(corrida, "sancion_nueva", "alta", s.NO_RESOLUCION or "", None,
                   f"sancion: {s.NOMBRE_PROVEEDOR}",
                   f"{s.TIPO_SANCION} - {s.DESCR_SANCION}", f"cedula={s.CEDULA_PROVEEDOR}")
             n += 1
