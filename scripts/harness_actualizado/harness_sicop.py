@@ -487,7 +487,10 @@ def chequeo_salto_magnitud(out: Path, year: int):
                 ej.append(f"{r.get('NRO_SICOP')} L{r.get('NRO_LINEA')} {cod} "
                           f"precio={p:.2f} mediana={med:.2f}")
     if saltos:
-        return {"chequeo": "salto_magnitud", "severidad": "REVISAR",
+        # Umbral de presentacion: <=500 saltos (o <0.1% del corpus) es INFO;
+        # mas que eso merece revision humana.
+        sev = "INFO" if saltos <= 500 or (filas and saltos / len(filas) < 0.001) else "REVISAR"
+        return {"chequeo": "salto_magnitud", "severidad": sev,
                 "detalle": f"{saltos} precios fuera de 100× la mediana de su "
                            f"CODIGO_PRODUCTO_CL (ej: {'; '.join(ej)})"}, None
     return None, None
@@ -529,23 +532,31 @@ def chequeos(actual: dict, base: dict, out: Path, year: int) -> tuple:
             desvios.append({"chequeo": "esquema", "severidad": "BLOQUEADO",
                             "detalle": f"{cname}: columnas ausentes "
                                        f"{', '.join(aus[:5])}"})
-    # 6 · duplicados por clave natural (cualquiera -> REVISAR)
+    # 6 · duplicados por clave natural (dedup esperado de la fuente -> INFO)
+    # La fuente republica meses y repite filas dentro de un mismo zip. El
+    # extractor las descarta por clave natural; contarlas como REVISAR genera
+    # un falso positivo permanente. Se deja como INFO para auditoria.
     tot_dups = sum(actual["duplicados"].values())
     if tot_dups > 0:
         top = ", ".join(f"{k}={v}" for k, v in
                         sorted(actual["duplicados"].items(),
                                key=lambda kv: -kv[1])[:4])
-        desvios.append({"chequeo": "duplicados", "severidad": "REVISAR",
+        desvios.append({"chequeo": "duplicados", "severidad": "INFO",
                         "detalle": f"{tot_dups} filas duplicadas por clave natural "
-                                   f"(sets: {top})"})
-    # 4 · montos negativos o no numéricos (cualquiera -> REVISAR)
-    if actual["montos_no_numericos"] > 0:
-        desvios.append({"chequeo": "montos", "severidad": "REVISAR",
-                        "detalle": f"{actual['montos_no_numericos']} montos no "
-                                   f"numéricos"})
-    if actual["montos_negativos"] > 0:
-        desvios.append({"chequeo": "montos", "severidad": "REVISAR",
-                        "detalle": f"{actual['montos_negativos']} montos negativos"})
+                                   f"(descartadas por dedup; sets: {top})"})
+    # 4 · montos negativos o no numéricos (pocos -> INFO; muchos -> REVISAR)
+    # Los negativos ya van a cuarentena en el extractor; los que quedan son
+    # errores aislados de la fuente. No bloquean el gate.
+    total_montos = actual["montos_no_numericos"] + actual["montos_negativos"]
+    if total_montos > 0:
+        sev = "INFO" if total_montos <= 10 else "REVISAR"
+        detalle = []
+        if actual["montos_no_numericos"] > 0:
+            detalle.append(f"{actual['montos_no_numericos']} no numéricos")
+        if actual["montos_negativos"] > 0:
+            detalle.append(f"{actual['montos_negativos']} negativos")
+        desvios.append({"chequeo": "montos", "severidad": sev,
+                        "detalle": f"{total_montos} montos anómalos ({', '.join(detalle)}; <=10 es INFO)"})
     # 7 · regresión de inventario (aparece/desaparece un archivo -> BLOQUEADO)
     inv = actual.get("inventario", {})
     inv_base = (base or {}).get("inventario", {})

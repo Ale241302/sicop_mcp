@@ -1,6 +1,10 @@
 ﻿services:
   db:
-    image: postgres:18
+    build:
+      context: .
+      dockerfile: Dockerfile.db
+    image: sicop-postgres:18-pgvector
+    restart: unless-stopped
     environment:
       POSTGRES_DB: sicop
       POSTGRES_USER: sicop
@@ -15,9 +19,11 @@
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
 
   django:
     build: .
+    restart: unless-stopped
     command: sh -c "python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120"
     volumes:
       - .:/app
@@ -26,7 +32,7 @@
       - ${SICOP_RECOVERY_DIR:-/opt/sicop_data/recuperacion}:/data/recuperacion
     environment:
       DJANGO_DEBUG: "1"
-      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,0.0.0.0,sicop.vlinte.work,django
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,0.0.0.0,sicop.vlinte.work,django,187.77.218.102
       POSTGRES_DB: sicop
       POSTGRES_USER: sicop
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sicop_dev_2026}
@@ -47,6 +53,7 @@
 
   celery-worker:
     build: .
+    restart: unless-stopped
     command: celery -A config worker -l info --concurrency=4
     volumes:
       - .:/app
@@ -72,6 +79,7 @@
 
   celery-beat:
     build: .
+    restart: unless-stopped
     command: celery -A config beat -l info
     volumes:
       - .:/app
@@ -85,6 +93,7 @@
 
   mcp:
     build: .
+    restart: unless-stopped
     command: python -m sicop.mcp_server streamable-http --host 0.0.0.0 --port 9000 --path /mcp
     volumes:
       - .:/app

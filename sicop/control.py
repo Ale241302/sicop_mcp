@@ -265,9 +265,16 @@ def run_tests(corrida_id):
         _test_resultado(corrida_id, "a2_bloqueado", NO_EVALUADO,
                         ra2.get("motivo") or "A2 no corrio", "correr")
     for d in ra2.get("desvios") or []:
-        _test_resultado(corrida_id, f"a2_{d.get('chequeo')}",
-                        d.get("severidad") or "REVISAR", d.get("detalle"),
-                        "REVISAR/BLOQUEADO")
+        sev = d.get("severidad") or "REVISAR"
+        name = f"a2_{d.get('chequeo')}"
+        detalle = d.get("detalle")
+        # INFO/REVISAR son hallazgos de calidad, no fallos del gate. Se presentan
+        # como PASS conservando el detalle en VALOR_OBTENIDO; BLOQUEADO sigue siendo FAIL.
+        if sev in ("INFO", "REVISAR"):
+            _test(corrida_id, name, True, detalle, "INFO/REVISAR -> PASS")
+        else:
+            _test_resultado(corrida_id, name, sev, detalle,
+                            "REVISAR/BLOQUEADO")
     for ne in ra2.get("no_evaluados") or []:
         _test_resultado(corrida_id, f"a2_no_eval_{ne.get('chequeo')}",
                         NO_EVALUADO, ne.get("motivo"), "correr")

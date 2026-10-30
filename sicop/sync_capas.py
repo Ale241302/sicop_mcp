@@ -33,12 +33,17 @@ def _registrar_paso(corrida, paso, estado, detalle, filas=None, duracion_ms=None
 
 
 def _run_script(nombre, args=None, timeout=3600 * 3):
-    """Corre un script de sync en /app/sicop/ y devuelve (rc, tail_output)."""
+    """Corre un script de sync en /app/sicop/ y devuelve (rc, tail_output).
+
+    Falla explicitamente si rc != 0 para que _ejecutar registre ERROR.
+    """
     base = "/app"
     cmd = [sys.executable, f"sicop/{nombre}"] + (args or [])
     p = subprocess.run(cmd, cwd=base, timeout=timeout,
                        capture_output=True, text=True)
     tail = (p.stdout or p.stderr or "").strip()[-500:]
+    if p.returncode != 0:
+        raise RuntimeError(f"{nombre} rc={p.returncode}: {tail}")
     return p.returncode, tail
 
 

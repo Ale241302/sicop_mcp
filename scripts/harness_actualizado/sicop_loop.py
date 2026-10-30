@@ -655,6 +655,7 @@ def procesar_conjunto(conf: dict, nombre: str, raw: bytes, mes: str, writer,
         rec = {h: (row[i].strip() if i < len(row) else "") for i, h in enumerate(header)}
         if any(not rec.get(k) for k in conf["obligatorios"]):
             oblig_vacios += 1
+        monto_negativo = False
         for mc in monto_cols:
             v = rec.get(mc, "")
             if not v:
@@ -664,6 +665,19 @@ def procesar_conjunto(conf: dict, nombre: str, raw: bytes, mes: str, writer,
                 monto_no_num += 1
             elif p < 0:
                 monto_neg += 1
+                monto_negativo = True
+        if monto_negativo:
+            # Cuarentena: la fuente publico un monto negativo (error aislado).
+            # Se archiva cruda y no entra al conjunto limpio.
+            cuarentena += 1
+            if qwriter is not None:
+                qwriter.writerow({
+                    "CONJUNTO": nombre, "MES_PUBLICACION": mes,
+                    "MOTIVO": "monto negativo",
+                    "N_CAMPOS": len(row),
+                    "CAMPOS_CRUDOS": json.dumps(list(row), ensure_ascii=False),
+                })
+            continue
         key = tuple(rec.get(k, "") for k in conf["clave"])
         if key in vistos:
             dups += 1

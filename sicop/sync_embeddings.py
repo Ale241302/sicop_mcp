@@ -72,7 +72,26 @@ def upsert_batch(rows):
             )
 
 
+def _pgvector_disponible():
+    """True si la extension vector esta instalada y la tabla emb_doc es usable."""
+    try:
+        with connection.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_extension WHERE extname='vector'")
+            if not cur.fetchone():
+                return False
+            # prueba de fuego: acceder al tipo vector
+            cur.execute("SELECT '[1,2,3]'::vector")
+            cur.fetchone()
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"pgvector no disponible: {type(e).__name__}: {e}", flush=True)
+        return False
+
+
 def run(full=False):
+    if not _pgvector_disponible():
+        print("SKIP: pgvector no esta disponible; no se generan embeddings", flush=True)
+        return
     total = total_productos()
     print(f"productos totales: {total}", flush=True)
     offset = 0

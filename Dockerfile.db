@@ -1,0 +1,8 @@
+FROM postgres:18
+
+# Instala pgvector y Apache AGE para Postgres 18.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       postgresql-18-pgvector \
+       postgresql-18-age \
+    && rm -rf /var/lib/apt/lists/*
