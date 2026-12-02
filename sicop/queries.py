@@ -2706,13 +2706,12 @@ def procedimientos_por_fecha(fecha=None, desde=None, hasta=None, campo="apertura
             LEFT JOIN (
                 SELECT DISTINCT "NRO_SICOP" FROM gold_carteles_objetados
             ) o ON o."NRO_SICOP" = b.nro
-            LEFT JOIN LATERAL (
-                SELECT g."TIPO_RECURSO", g."RESULTADO", g."PROSPERO"
-                FROM gold_recursos_desenlace g
-                WHERE g."NRO_SICOP" = b.nro
-                ORDER BY g."FECHA_PRESENTACION_RECURSO" DESC NULLS LAST
-                LIMIT 1
-            ) r ON TRUE
+            LEFT JOIN (
+                SELECT DISTINCT ON ("NRO_SICOP")
+                       "NRO_SICOP", "TIPO_RECURSO", "RESULTADO", "PROSPERO"
+                FROM gold_recursos_desenlace
+                ORDER BY "NRO_SICOP", "FECHA_PRESENTACION_RECURSO" DESC NULLS LAST
+            ) r ON r."NRO_SICOP" = b.nro
         )
     """
 

@@ -85,7 +85,8 @@ class SicopCarteles(TimestampedMixin):
     class Meta:
         db_table = 'sicop_carteles'
         verbose_name = 'carteles'
-        indexes = [models.Index(fields=['FECHAH_APERTURA']), models.Index(fields=['NRO_SICOP'])]
+        indexes = [models.Index(fields=['FECHAH_APERTURA']), models.Index(fields=['NRO_SICOP']),
+                   models.Index(fields=['FECHA_PUBLICACION'])]
 
 
 class SicopContratos(TimestampedMixin):
