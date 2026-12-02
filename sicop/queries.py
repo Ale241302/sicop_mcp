@@ -1,6 +1,6 @@
 """Consultas de negocio SICOP compartidas entre la API y el MCP."""
 from decimal import Decimal
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from django.db.models import Count, Q, Sum
 
@@ -21,6 +21,17 @@ from .models import (
     GoldSancionesProveedores,
     GoldPrecioPorInstitucion,
 )
+
+# Nombres de mes/dia normalizados (sin acentos: f_norm_py los deja asi).
+# Viven arriba porque los usa tanto el parser de fechas de la agenda como el
+# clasificador de intenciones.
+_MESES_FECHA = {
+    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
+    "julio": 7, "agosto": 8, "setiembre": 9, "septiembre": 9, "octubre": 10,
+    "noviembre": 11, "diciembre": 12,
+}
+_DIAS_SEMANA = {"lunes": 0, "martes": 1, "miercoles": 2, "jueves": 3,
+                "viernes": 4, "sabado": 5, "domingo": 6}
 
 
 def to_plain(value):
@@ -1426,6 +1437,7 @@ _STOP_QUERY_WORDS = {
 }
 
 _INTENCIONES = [
+    ("AGENDA", ["cierra", "cierran", "cierre", "vence", "vencen", "abre", "abren", "apertura", "aperturas", "se puede ofertar", "para ofertar", "plazo", "recepcion de ofertas", "presentar ofertas", "esta semana", "manana"]),
     ("FICHA_PROVEEDOR", ["ficha", "quien es", "perfil de", "proveedor", "empresa", "adjudicaciones de", "cuantas licitaciones", "cuanto ha ganado", "cuanto gana", "negocio de", "captacion", "ejecucion"]),
     ("MERCADO", ["mercado", "familia", "producto mas", "quienes proveen", "quien compra", "estructura de mercado"]),
     ("COMPETENCIA", ["compiten", "competencia", "rival", "contra quien", "cara a cara", "vs ", "versus", "quien gana", "compite"]),
@@ -1449,6 +1461,14 @@ _TRAMPAS_NIVEL = {
 # Cubren el lenguaje natural ambiguo que las keywords no capturan. Se embeben una
 # vez (cache en Redis) y la pregunta se clasifica contra el ejemplo mas cercano.
 _EJEMPLOS_INTENCION = {
+    "AGENDA": [
+        "que licitaciones cierran manana",
+        "que abre esta semana",
+        "cuantas licitaciones vencen el 3 de diciembre",
+        "que se puede ofertar en los proximos 7 dias",
+        "que carteles cierran hoy",
+        "agenda de aperturas de la proxima semana",
+    ],
     "FICHA_PROVEEDOR": [
         "cuantas licitaciones ha ganado marluvas",
         "cuanto ha facturado sondel en total",
@@ -1559,6 +1579,57 @@ def _clasificar_semantico(texto, top=3):
     return ranked[:top]
 
 
+_VERBOS_AGENDA = (
+    "cierra", "cierran", "cierre", "vence", "vencen", "abre", "abren", "apertura",
+    "anulacion", "se puede ofertar", "para ofertar", "plazo", "recepcion de ofertas",
+    "presentar ofertas", "publico", "publicaron", "publicada", "publicadas",
+    "publicado", "publicados", "salio", "salieron", "convocatoria",
+)
+_PALABRAS_FECHA_AGENDA = tuple(_MESES_FECHA) + tuple(_DIAS_SEMANA) + (
+    "hoy", "manana", "pasado manana", "ayer", "anteayer", "esta semana",
+    "proxima semana", "semana que viene", "otra semana", "siguiente semana",
+    "este mes", "mes que viene", "proximo mes", "siguiente mes", "fin de mes",
+    "proximos dias", "siguientes dias",
+)
+
+
+def _es_consulta_agenda(texto):
+    """True si la pregunta pide procedimientos POR FECHA (agenda), no por
+    institucion/producto. Exige verbo de calendario + expresion de fecha: asi
+    'cuantas licitaciones saco el ICE' no se desvia a la agenda."""
+    import re
+
+    t = f_norm_py(texto or "")
+    if not t:
+        return False
+    tiene_verbo = any(v in t for v in _VERBOS_AGENDA)
+    if not tiene_verbo:
+        return False
+    tiene_fecha = (
+        any(p in t for p in _PALABRAS_FECHA_AGENDA)
+        or bool(re.search(r"\b\d{1,2}[/-]\d{1,2}([/-]20\d{2})?\b", t))
+        or bool(re.search(r"\b20\d{2}-\d{1,2}-\d{1,2}\b", t))
+        or bool(re.search(rf"\b\d{{1,2}}\s+de\s+({'|'.join(_MESES_FECHA)})\b", t))
+        or bool(re.search(r"\b(?:en|proximos|proximas|siguientes)\s+\d{1,2}\s+dias?\b", t))
+    )
+    if tiene_fecha:
+        return True
+    # "que se puede ofertar" / "que hay para ofertar": sin fecha explicita,
+    # el caller usa la ventana por defecto (proximos 7 dias).
+    return any(k in t for k in ("se puede ofertar", "para ofertar",
+                                "que hay para ofertar", "donde ofertar"))
+
+
+def _campo_agenda(texto):
+    """'publicacion' si la pregunta habla de lo publicado; si no, 'apertura'."""
+    t = f_norm_py(texto or "")
+    if any(k in t for k in ("public", "salio", "salieron", "convocatoria")):
+        if not any(k in t for k in ("cierra", "cierran", "cierre", "apertura",
+                                    "abre", "abren", "vence", "vencen")):
+            return "publicacion"
+    return "apertura"
+
+
 def _clasificar_intencion(texto, ner=None):
     """Clasifica la intencion: primero por keywords (rapido, determinista) y si
     queda GENERAL/KB ambiguo, refina por SEMANTICA (embeddings) para entender
@@ -1575,6 +1646,11 @@ def _clasificar_intencion(texto, ner=None):
     # un nro_sicop puntual en el texto -> expediente/trazabilidad, no busqueda libre
     if ner.get("nro_sicop"):
         return "PROCEDIMIENTO"
+    # agenda por fecha: "que cierra manana", "que abre esta semana", "que se
+    # publico en octubre". Va antes de las keywords de licitacion porque esas
+    # mismas palabras aparecen en la pregunta y la desviarian a BUSCAR_LICITACION.
+    if _es_consulta_agenda(texto):
+        return "AGENDA"
     # preguntas de conteo/negocio de un proveedor ('cuantas licitaciones ha hecho
     # X', 'cuanto ha ganado X') -> FICHA, no busqueda de carteles sueltos.
     es_conteo = any(k in t for k in ("cuantas", "cuantos", "cuanto", "cuanta",
@@ -1903,6 +1979,34 @@ def _anio_consulta(texto, ner):
     return None
 
 
+# Sinonimos por palabra de producto: "calzado" tambien matchea "BOTA", "ZAPATO".
+# Vive a nivel de modulo para que la busqueda de licitaciones y la agenda por
+# fecha usen exactamente el mismo criterio.
+_SINONIMOS_PRODUCTO = {
+    "calzado": {"calzado", "zapato", "zapatos", "bota", "botas", "botin",
+                "zapatillas", "calzado"},
+    "zapato": {"calzado", "zapato", "zapatos", "botas", "bota", "calzado"},
+    "bota": {"calzado", "zapato", "bota", "botas", "botin", "calzado"},
+    "zapatos": {"calzado", "zapato", "zapatos", "bota", "botas", "botin"},
+    "botas": {"calzado", "zapato", "bota", "botas", "botin"},
+    "computadora": {"computadora", "computador", "computo", "pc", "laptop", "portatil"},
+    "laptop": {"computadora", "computador", "laptop", "portatil", "notebook"},
+    "impresora": {"impresora", "impresion"},
+    "papel": {"papel", "papeleria", "resma"},
+    "seguridad": {"seguridad"},
+    "uniforme": {"uniforme", "uniforme", "vestimenta"},
+    "medicamento": {"medicamento", "medicina", "farmaco", "farmaco", "droga"},
+    "combustible": {"combustible", "gasolina", "diesel", "gasoil", "bunker", "carburante"},
+    "llanta": {"llanta", "neumatico", "caucho", "cubierta"},
+    "aceite": {"aceite", "lubricante", "lubricacion"},
+    "alimento": {"alimento", "alimentacion", "comida", "viveres", "comestible"},
+    "leche": {"leche", "lacteo"},
+    "huevo": {"huevo", "huevos"},
+    "carne": {"carne", "carnicos", "res", "pollo", "cerdo"},
+    "desinfectante": {"desinfectante", "limpieza", "jabon", "desinfeccion"},
+}
+
+
 def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
                           anio=None, mes=None, limit=0):
     """Busca licitaciones/procedimientos por institucion + termino de producto
@@ -1932,32 +2036,8 @@ def procedimientos_buscar(institucion=None, proveedor=None, termino=None,
         if anio and not anio.isdigit():
             anio = None
 
-        # ---- sinonimos por palabra de producto (calzado -> zapato/bota/...) ----
-        # Agrupamos por "familia de palabra" para que un cartel que dice
-        # "BOTA DE SEGURIDAD" matchee una consulta por "calzado de seguridad".
-        _SINONIMOS = {
-            "calzado": {"calzado", "zapato", "zapatos", "bota", "botas", "botin",
-                        "zapatillas", "calzado"},
-            "zapato": {"calzado", "zapato", "zapatos", "botas", "bota", "calzado"},
-            "bota": {"calzado", "zapato", "bota", "botas", "botin", "calzado"},
-            "zapatos": {"calzado", "zapato", "zapatos", "bota", "botas", "botin"},
-            "botas": {"calzado", "zapato", "bota", "botas", "botin"},
-            "computadora": {"computadora", "computador", "computo", "pc", "laptop", "portatil"},
-            "laptop": {"computadora", "computador", "laptop", "portatil", "notebook"},
-            "impresora": {"impresora", "impresion"},
-            "papel": {"papel", "papeleria", "resma"},
-            "seguridad": {"seguridad"},
-            "uniforme": {"uniforme", "uniforme", "vestimenta"},
-            "medicamento": {"medicamento", "medicina", "farmaco", "farmaco", "droga"},
-            "combustible": {"combustible", "gasolina", "diesel", "gasoil", "bunker", "carburante"},
-            "llanta": {"llanta", "neumatico", "caucho", "cubierta"},
-            "aceite": {"aceite", "lubricante", "lubricacion"},
-            "alimento": {"alimento", "alimentacion", "comida", "viveres", "comestible"},
-            "leche": {"leche", "lacteo"},
-            "huevo": {"huevo", "huevos"},
-            "carne": {"carne", "carnicos", "res", "pollo", "cerdo"},
-            "desinfectante": {"desinfectante", "limpieza", "jabon", "desinfeccion"},
-        }
+        # sinonimos por palabra de producto (mapa unico a nivel de modulo)
+        _SINONIMOS = _SINONIMOS_PRODUCTO
 
         def _grupos_termino(txt):
             """Divide el termino en grupos de sinonimos (uno por palabra).
@@ -2255,6 +2335,545 @@ def procedimientos_familia(familia_unspsc, mes=None, anio=None, institucion=None
     return out
 
 
+# ---------------------------------------------------------------------------
+# AGENDA POR FECHA: que cierra / que abre / que se publico
+# ---------------------------------------------------------------------------
+# El corpus no tenia indice por fecha: sicop_tiempos_por_etapa barria desde 2020
+# sin offset y ninguna tool filtraba por FECHAH_APERTURA. El dato siempre estuvo
+# en la fuente (sicop_carteles.FECHAH_APERTURA, con indice propio). Aca se expone,
+# resolviendo de paso los tres agujeros que impedian responder "que cierra manana":
+#   1) carteles objetados/recurridos (la apertura puede correrse)
+#   2) montos simbolicos (<= 1) que no son presupuesto
+#   3) corte de datos (hasta que fecha hay carteles cargados)
+
+
+def _hoy_cr():
+    """Fecha de HOY en Costa Rica (America/Costa_Rica), no en UTC."""
+    try:
+        from django.utils import timezone
+
+        return timezone.localdate()
+    except Exception:  # noqa: BLE001
+        return date.today()
+
+
+def _fecha_iso(valor):
+    """date desde date/datetime o texto 'YYYY-MM-DD' / 'DD/MM/YYYY'. None si no."""
+    import re
+
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, date):
+        return valor
+    v = str(valor or "").strip()
+    if not v:
+        return None
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", v)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", v)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+    return None
+
+
+def _fin_de_mes(d):
+    if d.month == 12:
+        return date(d.year, 12, 31)
+    return date(d.year, d.month + 1, 1) - timedelta(days=1)
+
+
+def _parse_fecha_rango(texto, hoy=None):
+    """Traduce una expresion de fecha en lenguaje natural a (desde, hasta).
+
+    Acepta 'hoy', 'manana', 'pasado manana', 'ayer', 'esta semana',
+    'la proxima semana', 'este mes', 'el proximo mes', 'en 10 dias',
+    'el lunes', '3 de diciembre', 'del 3 al 5 de diciembre', '3/12',
+    '2026-12-03' y 'diciembre 2026'. Devuelve (None, None) si no hay fecha:
+    el caller decide el rango por defecto (no se inventa una fecha).
+    """
+    import re
+
+    t = f_norm_py(texto or "")
+    if not t:
+        return None, None
+    h = hoy or _hoy_cr()
+
+    # 1) rango explicito con nombre de mes: "del 3 al 5 de diciembre de 2026"
+    meses = "|".join(_MESES_FECHA)
+    m = re.search(
+        rf"(?:del|desde el|entre el)?\s*(\d{{1,2}})\s*(?:al|hasta el|y)\s*"
+        rf"(\d{{1,2}})\s+de\s+({meses})(?:\s+(?:de|del)\s+(20\d{{2}}))?", t)
+    if m:
+        mm = _MESES_FECHA[m.group(3)]
+        aa = int(m.group(4)) if m.group(4) else h.year
+        try:
+            return date(aa, mm, int(m.group(1))), date(aa, mm, int(m.group(2)))
+        except ValueError:
+            pass
+
+    # 2) fecha explicita numerica: 2026-12-03 / 3/12/2026 / 03-12-2026
+    m = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", t)
+    if m:
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return d, d
+        except ValueError:
+            pass
+    m = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b", t)
+    if m:
+        try:
+            d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            return d, d
+        except ValueError:
+            pass
+    m = re.search(r"\b(\d{1,2})/(\d{1,2})\b", t)
+    if m:
+        try:
+            d = date(h.year, int(m.group(2)), int(m.group(1)))
+            if (h - d).days > 30:  # 3/1 en diciembre es del anio siguiente
+                d = date(h.year + 1, int(m.group(2)), int(m.group(1)))
+            return d, d
+        except ValueError:
+            pass
+
+    # 3) relativos
+    if "pasado manana" in t:
+        d = h + timedelta(days=2)
+        return d, d
+    if re.search(r"\bmanana\b", t):
+        d = h + timedelta(days=1)
+        return d, d
+    if re.search(r"\bhoy\b", t):
+        return h, h
+    if "anteayer" in t or "antiayer" in t:
+        d = h - timedelta(days=2)
+        return d, d
+    if re.search(r"\bayer\b", t):
+        d = h - timedelta(days=1)
+        return d, d
+
+    # 4) semanas
+    if any(k in t for k in ("semana que viene", "proxima semana", "otra semana",
+                            "siguiente semana")):
+        lunes = h + timedelta(days=(7 - h.weekday()))
+        return lunes, lunes + timedelta(days=6)
+    if any(k in t for k in ("esta semana", "semana actual", "semana en curso")):
+        return h, h + timedelta(days=6 - h.weekday())
+
+    # 5) meses (rango completo)
+    if any(k in t for k in ("mes que viene", "proximo mes", "siguiente mes")):
+        primero = date(h.year + (1 if h.month == 12 else 0),
+                       1 if h.month == 12 else h.month + 1, 1)
+        return primero, _fin_de_mes(primero)
+    if any(k in t for k in ("este mes", "mes actual", "mes en curso", "fin de mes")):
+        return h, _fin_de_mes(h)
+
+    # 6) "en los proximos 10 dias" / "siguientes 5 dias"
+    m = re.search(r"\b(?:en|proximos|proximas|siguientes)\s+(?:los\s+|las\s+)?"
+                  r"(\d{1,2})\s+dias?\b", t)
+    if m:
+        return h, h + timedelta(days=int(m.group(1)))
+
+    # 7) dia de la semana: "el lunes", "el proximo viernes"
+    for nombre, idx in _DIAS_SEMANA.items():
+        if re.search(rf"\b{nombre}\b", t):
+            delta = (idx - h.weekday()) % 7
+            if delta == 0 and "proximo" in t:
+                delta = 7
+            d = h + timedelta(days=delta)
+            return d, d
+
+    # 8) "3 de diciembre [de 2026]"
+    m = re.search(rf"\b(\d{{1,2}})\s+de\s+({meses})(?:\s+(?:de|del)\s+(20\d{{2}}))?", t)
+    if m:
+        mm = _MESES_FECHA[m.group(2)]
+        aa = int(m.group(3)) if m.group(3) else h.year
+        if not m.group(3) and mm < h.month:
+            aa += 1
+        try:
+            d = date(aa, mm, int(m.group(1)))
+            return d, d
+        except ValueError:
+            pass
+
+    # 9) solo el mes: "diciembre", "diciembre 2026"
+    for nombre, mm in _MESES_FECHA.items():
+        if re.search(rf"\b{nombre}\b", t):
+            m_anio = re.search(r"\b(20\d{2})\b", t)
+            aa = int(m_anio.group(1)) if m_anio else h.year
+            primero = date(aa, mm, 1)
+            return primero, _fin_de_mes(primero)
+
+    return None, None
+
+
+def _monto_info(monto):
+    """(confiable, nota) del MONTO_EST de un cartel.
+
+    La fuente publica montos simbolicos de 1 (placeholder) en cientos de
+    carteles: sumarlos contamina cualquier total. Se marcan y se excluyen.
+    """
+    if monto is None:
+        return False, "sin monto estimado en el cartel"
+    try:
+        v = Decimal(str(monto))
+    except Exception:  # noqa: BLE001
+        return False, "monto ilegible en la fuente"
+    if v <= 1:
+        return False, "monto simbolico (<= 1): placeholder de la fuente, no es presupuesto"
+    return True, None
+
+
+def _grupo_estado(stat, objetado=False, recurrido=False):
+    """Estado normalizado del cartel (una sola etiqueta estable)."""
+    s = f_norm_py(stat or "")
+    if objetado or s.startswith("objetado"):
+        return "OBJETADO"
+    if "apelacion" in s or "revocacion" in s or recurrido:
+        return "RECURRIDO"
+    if s in ("publicado", "en recepcion de ofertas", "en apertura"):
+        return "EN_OFERTA"
+    if "evaluacion" in s:
+        return "EN_EVALUACION"
+    if "adjudicad" in s or "firme" in s:
+        return "ADJUDICADO"
+    if "contrato" in s:
+        return "CONTRATADO"
+    if any(k in s for k in ("desierto", "infructuoso", "sin efecto", "nulidad")):
+        return "CERRADO_SIN_ADJUDICACION"
+    return "OTRO"
+
+
+def _cond_texto_sql(texto, alias="c"):
+    """Condicion SQL que matchea el OBJETO del cartel con el termino y sus
+    sinonimos ('calzado' -> bota/zapato). Devuelve (sql, params)."""
+    palabras = [w for w in f_norm_py(texto or "").split()
+                if len(w) >= 4 and w not in {"para", "tipo", "con", "del", "material"}]
+    if not palabras:
+        return "true", []
+    conds, params = [], []
+    for p in palabras:
+        sinon = sorted(_SINONIMOS_PRODUCTO.get(p) or {p})
+        sub = " OR ".join([f"f_norm(coalesce({alias}.\"CARTEL_NM\",'')) LIKE %s"] * len(sinon))
+        conds.append(f"({sub})")
+        params.extend([f"%{w}%" for w in sinon])
+    return " AND ".join(conds), params
+
+
+def _corte_agenda(hoy=None):
+    """Bloque de frescura: hasta que fecha hay carteles cargados.
+
+    Sin esto, un "no hay nada" se confunde con "no hay nada en la fuente". El
+    corte se calcula con el dato real, no con una constante hardcodeada.
+    """
+    hoy = hoy or _hoy_cr()
+    out = {"hoy": hoy.isoformat(), "datos_hasta": None, "ultima_carga": None,
+           "dias_desde_ultima_publicacion": None, "frescura": "DESCONOCIDA",
+           "aperturas_futuras": None, "nota": ""}
+    try:
+        from django.db import connection
+
+        with connection.cursor() as cur:
+            cur.execute('SELECT max("FECHA_PUBLICACION"), max("MES_ZIP"), '
+                        'count(*) FILTER (WHERE "FECHAH_APERTURA" >= now()) '
+                        'FROM sicop_carteles')
+            pub, meszip, futuras = cur.fetchone()
+    except Exception as exc:  # noqa: BLE001
+        out["nota"] = f"no se pudo leer el corte de datos ({type(exc).__name__})"
+        return out
+    out["ultima_carga"] = meszip
+    out["aperturas_futuras"] = int(futuras or 0)
+    if pub:
+        out["datos_hasta"] = pub.isoformat()
+        dias = (hoy - pub).days
+        out["dias_desde_ultima_publicacion"] = dias
+        out["frescura"] = "AL_DIA" if dias <= 2 else ("ACEPTABLE" if dias <= 5 else "ATRASADA")
+        out["nota"] = (f"carteles cargados hasta el {pub} ({dias} dia(s) antes de hoy). "
+                       "Un cartel publicado despues de esa fecha puede faltar en la "
+                       "base: no significa que no exista en SICOP.")
+    return out
+
+
+def procedimientos_por_fecha(fecha=None, desde=None, hasta=None, campo="apertura",
+                             institucion=None, estado=None, tipo=None, texto=None,
+                             limit=0, offset=0):
+    """Licitaciones por FECHA de apertura (cierre de ofertas) o de publicacion.
+
+    fecha: lenguaje natural ('manana', 'esta semana', '3 de diciembre').
+    desde/hasta: rango exacto 'YYYY-MM-DD' (tienen prioridad sobre `fecha`).
+    campo: 'apertura' (default) o 'publicacion'.
+    El objeto del cartel sale de CARTEL_NM (disponible tambien en procedimientos
+    vivos, donde lineas_cartel esta vacio).
+    """
+    from django.db import connection
+    from django.utils import timezone
+
+    hoy = _hoy_cr()
+    supuesto = None
+    d1 = _fecha_iso(desde)
+    d2 = _fecha_iso(hasta)
+    if d1 or d2:
+        d1 = d1 or d2
+        d2 = d2 or d1
+        if d1 > d2:
+            d1, d2 = d2, d1
+    elif fecha:
+        d1, d2 = _parse_fecha_rango(fecha, hoy)
+        if not d1:
+            d1, d2 = hoy, hoy + timedelta(days=7)
+            supuesto = (f"no se reconocio una fecha en '{fecha}': se muestran las "
+                        "aperturas de los proximos 7 dias")
+    else:
+        d1, d2 = hoy, hoy + timedelta(days=7)
+        supuesto = "sin fecha explicita: aperturas de los proximos 7 dias"
+
+    campo = "publicacion" if f_norm_py(str(campo or "")).startswith("publi") else "apertura"
+    cond_texto, params_texto = _cond_texto_sql(texto)
+
+    # --- WHERE sobre sicop_carteles (usa el indice de FECHAH_APERTURA) ---
+    if campo == "apertura":
+        try:
+            desde_ts = timezone.make_aware(datetime(d1.year, d1.month, d1.day))
+            hasta_ts = timezone.make_aware(datetime(d2.year, d2.month, d2.day)) + timedelta(days=1)
+        except Exception:  # noqa: BLE001
+            desde_ts = datetime(d1.year, d1.month, d1.day)
+            hasta_ts = datetime(d2.year, d2.month, d2.day) + timedelta(days=1)
+        where = ['c."FECHAH_APERTURA" >= %s', 'c."FECHAH_APERTURA" < %s']
+        params = [desde_ts, hasta_ts]
+    else:
+        where = ['c."FECHA_PUBLICACION" >= %s', 'c."FECHA_PUBLICACION" <= %s']
+        params = [d1, d2]
+
+    if institucion:
+        ced = None
+        try:
+            ced, _ = _resolver_cedula(institucion, tipos=["INSTITUCION"])
+        except Exception:  # noqa: BLE001
+            ced = None
+        if ced:
+            where.append('c."CEDULA_INSTITUCION" = %s')
+            params.append(str(ced))
+        else:
+            where.append('c."CEDULA_INSTITUCION" IN (SELECT "CEDULA" FROM '
+                         'sicop_instituciones WHERE f_norm("NOMBRE_INSTITUCION") LIKE %s)')
+            params.append(f"%{f_norm_py(str(institucion))}%")
+
+    if tipo:
+        where.append('f_norm(coalesce(c."TIPO_PROCEDIMIENTO",\'\')) LIKE %s')
+        params.append(f"%{f_norm_py(str(tipo))}%")
+
+    if cond_texto and cond_texto != "true":
+        where.append(cond_texto)
+        params.extend(params_texto)
+
+    cte = f"""
+        WITH base AS (
+            SELECT DISTINCT ON (c."NRO_SICOP")
+                   c."NRO_SICOP" AS nro,
+                   c."NRO_PROCEDIMIENTO" AS proc,
+                   c."CEDULA_INSTITUCION" AS ced,
+                   c."FECHA_PUBLICACION" AS pub,
+                   c."FECHAH_APERTURA" AS ap,
+                   c."MONTO_EST" AS monto,
+                   c."CARTEL_STAT" AS stat,
+                   c."CARTEL_NM" AS objeto,
+                   c."CLAS_OBJ" AS clas,
+                   c."TIPO_PROCEDIMIENTO" AS tipo,
+                   c."MODALIDAD_PROCEDIMIENTO" AS modalidad,
+                   c."DES_EXCEPCION" AS excepcion
+            FROM sicop_carteles c
+            WHERE {' AND '.join(where)}
+            ORDER BY c."NRO_SICOP", c."MES_ZIP" DESC NULLS LAST, c.id DESC
+        ), j AS (
+            SELECT b.*,
+                   i."NOMBRE_INSTITUCION" AS inst,
+                   (o."NRO_SICOP" IS NOT NULL) AS en_objetados,
+                   r."TIPO_RECURSO" AS rec_tipo,
+                   r."RESULTADO" AS rec_resultado,
+                   r."PROSPERO" AS rec_prospero
+            FROM base b
+            LEFT JOIN (
+                SELECT DISTINCT ON ("CEDULA") "CEDULA", "NOMBRE_INSTITUCION"
+                FROM sicop_instituciones
+            ) i ON i."CEDULA" = b.ced
+            LEFT JOIN (
+                SELECT DISTINCT "NRO_SICOP" FROM gold_carteles_objetados
+            ) o ON o."NRO_SICOP" = b.nro
+            LEFT JOIN LATERAL (
+                SELECT g."TIPO_RECURSO", g."RESULTADO", g."PROSPERO"
+                FROM gold_recursos_desenlace g
+                WHERE g."NRO_SICOP" = b.nro
+                ORDER BY g."FECHA_PRESENTACION_RECURSO" DESC NULLS LAST
+                LIMIT 1
+            ) r ON TRUE
+        )
+    """
+
+    # --- filtro de estado (sobre j: ya tiene objetado/recurrido resueltos) ---
+    est = f_norm_py(str(estado or ""))
+    w_est, p_est = [], []
+    if est and est not in ("todos", "todas", "todo", "cualquiera"):
+        if est.startswith("vivo") or est in ("abierto", "abierta", "abiertos",
+                                             "abiertas", "vigente", "vigentes",
+                                             "ofertando", "en curso"):
+            w_est.append("f_norm(coalesce(j.stat,'')) IN ('publicado','en recepcion "
+                         "de ofertas','en apertura','objetado','apelacion o revocacion')")
+        elif est.startswith("objetad"):
+            w_est.append("(j.en_objetados OR f_norm(coalesce(j.stat,'')) LIKE 'objetado%')")
+        elif est.startswith("recurrid"):
+            w_est.append("j.rec_tipo IS NOT NULL")
+        else:
+            w_est.append("f_norm(coalesce(j.stat,'')) LIKE %s")
+            p_est.append(f"%{est}%")
+    where_est = (" WHERE " + " AND ".join(w_est)) if w_est else ""
+
+    try:
+        with connection.cursor() as cur:
+            # 1) agregados: total + por dia + por institucion (una sola pasada)
+            cur.execute(cte + f"""
+                SELECT COALESCE((j.ap AT TIME ZONE 'America/Costa_Rica')::date, j.pub) AS dia,
+                       j.ced, j.inst,
+                       count(*) AS n,
+                       sum(j.monto) FILTER (WHERE j.monto > 1) AS monto_ok,
+                       count(*) FILTER (WHERE j.monto IS NULL OR j.monto <= 1) AS sin_monto,
+                       count(*) FILTER (WHERE j.en_objetados
+                                          OR f_norm(coalesce(j.stat,'')) LIKE 'objetado%') AS objetados
+                FROM j{where_est}
+                GROUP BY 1, 2, 3
+                ORDER BY 1, 4 DESC
+            """, params + p_est)
+            agg = cur.fetchall()
+
+            # 2) detalle paginado
+            lim = int(limit) if limit and int(limit) > 0 else None
+            off = max(0, int(offset or 0))
+            sql_det = cte + f"""
+                SELECT j.nro, j.proc, j.inst, j.ced, j.tipo, j.modalidad,
+                       j.objeto, j.clas, j.excepcion, j.pub,
+                       to_char(j.ap AT TIME ZONE 'America/Costa_Rica',
+                               'YYYY-MM-DD"T"HH24:MI') AS ap_local,
+                       j.ap, j.monto, j.stat, j.en_objetados,
+                       j.rec_tipo, j.rec_resultado, j.rec_prospero
+                FROM j{where_est}
+                ORDER BY (j.ap IS NULL), j.ap, j.nro
+            """
+            if lim:
+                sql_det += " LIMIT %s OFFSET %s"
+                cur.execute(sql_det, params + p_est + [lim, off])
+            else:
+                if off:
+                    sql_det += " LIMIT 100000 OFFSET %s"
+                    cur.execute(sql_det, params + p_est + [off])
+                else:
+                    cur.execute(sql_det, params + p_est)
+            cols = [c[0] for c in cur.description]
+            detalle = [dict(zip(cols, r)) for r in cur.fetchall()]
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}",
+                "consulta": {"campo": campo, "desde": d1.isoformat(),
+                             "hasta": d2.isoformat()}}
+
+    total = sum(int(r[3] or 0) for r in agg)
+    por_dia, por_inst = {}, {}
+    for dia, ced, inst, n, monto_ok, sin_monto, objetados in agg:
+        k = dia.isoformat() if hasattr(dia, "isoformat") else str(dia)
+        d = por_dia.setdefault(k, {"FECHA": k, "n": 0, "monto_estimado_crc": 0.0})
+        d["n"] += int(n or 0)
+        d["monto_estimado_crc"] += float(monto_ok or 0)
+        nombre = inst or f"(institucion {ced})"
+        g = por_inst.setdefault(nombre, {"INSTITUCION": nombre, "n": 0,
+                                         "monto_estimado_crc": 0.0,
+                                         "objetados": 0, "sin_monto_confiable": 0})
+        g["n"] += int(n or 0)
+        g["monto_estimado_crc"] += float(monto_ok or 0)
+        g["objetados"] += int(objetados or 0)
+        g["sin_monto_confiable"] += int(sin_monto or 0)
+
+    filas = []
+    for r in detalle:
+        confiable, nota = _monto_info(r["monto"])
+        obj = bool(r["en_objetados"])
+        rec = bool(r["rec_tipo"])
+        grupo = _grupo_estado(r["stat"], obj, rec)
+        alertas = []
+        if obj:
+            alertas.append("cartel objetado: la fecha de apertura puede correrse")
+        if rec:
+            res = r["rec_resultado"] or "sin desenlace publicado"
+            alertas.append(f"recurso {r['rec_tipo']} ({res})")
+        if not confiable:
+            alertas.append("monto estimado no confiable (placeholder de la fuente)")
+        dias = None
+        if r["ap"] is not None:
+            dias = (r["ap"].date() - hoy).days
+        filas.append({
+            "NRO_SICOP": r["nro"],
+            "NRO_PROCEDIMIENTO": r["proc"],
+            "INSTITUCION": r["inst"],
+            "TIPO_PROCEDIMIENTO": r["tipo"],
+            "MODALIDAD_PROCEDIMIENTO": r["modalidad"],
+            "OBJETO": r["objeto"],
+            "CLAS_OBJ": r["clas"],
+            "EXCEPCION": r["excepcion"],
+            "FECHA_PUBLICACION": r["pub"].isoformat() if r["pub"] else None,
+            "FECHA_APERTURA": r["ap_local"],
+            "DIAS_PARA_APERTURA": dias,
+            "MONTO_EST": float(r["monto"]) if r["monto"] is not None else None,
+            "MONTO_CONFIABLE": confiable,
+            "MONTO_NOTA": nota,
+            "ESTADO": r["stat"],
+            "ESTADO_GRUPO": grupo,
+            "VIVO": grupo in ("EN_OFERTA", "OBJETADO", "RECURRIDO", "EN_EVALUACION"),
+            "OBJETADO": obj,
+            "RECURRIDO": rec,
+            "RECURSO_TIPO": r["rec_tipo"],
+            "RECURSO_RESULTADO": r["rec_resultado"],
+            "ALERTAS": alertas,
+        })
+
+    sin_conf = sum(1 for f in filas if not f["MONTO_CONFIABLE"])
+    return {
+        "consulta": {
+            "campo": campo,
+            "desde": d1.isoformat(),
+            "hasta": d2.isoformat(),
+            "institucion": institucion or None,
+            "estado": estado or None,
+            "tipo": tipo or None,
+            "texto": texto or None,
+            "supuesto": supuesto,
+        },
+        "total": total,
+        "devueltas": len(filas),
+        "truncado": len(filas) < total,
+        "por_dia": list(por_dia.values()),
+        "por_institucion": sorted(por_inst.values(), key=lambda g: (-g["n"], -g["monto_estimado_crc"])),
+        "monto_total_estimado_crc": round(sum(f["monto_estimado_crc"] for f in por_inst.values()), 2),
+        "montos_no_confiables_n": sin_conf,
+        "procedimientos": filas,
+        "corte": _corte_agenda(hoy),
+        "sobre": sobre(
+            "captacion (cartel: lo que se pidio)",
+            None,
+            extra=[
+                "FECHA_APERTURA = fecha y hora oficial de apertura (cierre de recepcion de ofertas); "
+                "un cartel objetado o recurrido puede tener fecha nueva",
+                "MONTO_EST es estimacion del cartel, NO presupuesto adjudicado; los montos <= 1 son "
+                "placeholders y se excluyen de las sumas (ver MONTO_CONFIABLE)",
+                "el objeto sale de CARTEL_NM: en procedimientos vivos lineas_cartel esta vacio",
+                "mira `corte.datos_hasta` antes de concluir que no hay nada: la base carga con rezago",
+            ],
+        ),
+    }
+
+
 def preguntar(pregunta):
     """FASE E: router de lenguaje natural. Clasifica la intencion, extrae
     entidades y responde con la tool gold correcta, declarando nivel de medicion
@@ -2292,6 +2911,19 @@ def preguntar(pregunta):
             respuesta["datos"] = expediente(ner["nro_sicop"])
         elif intencion == "PRECIO" and ner["familia"]:
             respuesta["datos"] = precios_institucion(ner["familia"], limit=0)
+        elif intencion == "AGENDA":
+            # procedimientos por fecha de apertura (o de publicacion).
+            d1, d2 = _parse_fecha_rango(texto)
+            inst = ner.get("institucion")
+            if isinstance(inst, dict):
+                inst = inst.get("cedula")
+            estado = "objetado" if "objetad" in f_norm_py(texto) else None
+            respuesta["rango"] = {"desde": d1.isoformat() if d1 else None,
+                                  "hasta": d2.isoformat() if d2 else None}
+            respuesta["campo"] = _campo_agenda(texto)
+            respuesta["datos"] = procedimientos_por_fecha(
+                desde=d1, hasta=d2, campo=respuesta["campo"],
+                institucion=inst, estado=estado, limit=0)
         elif intencion == "BUSCAR_LICITACION":
             # busqueda de licitaciones por institucion + producto y/o proveedor.
             # Si hay PROVEEDOR (ej 'donde ofertó Sondel'), el termino de producto
@@ -2340,6 +2972,8 @@ def _nivel_medicion(intencion):
         return "captacion (adjudicaciones)"
     if intencion == "BUSCAR_LICITACION":
         return "captacion (cartel: lo que se pidio, mes real de publicacion)"
+    if intencion == "AGENDA":
+        return "captacion (cartel: lo que se pidio, por fecha de apertura o publicacion)"
     if intencion in ("PRECIO", "SPECS"):
         return "oferta (precios ofertados)"
     return "no aplica (conocimiento/regla)"

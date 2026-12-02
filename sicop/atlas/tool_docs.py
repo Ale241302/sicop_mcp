@@ -24,6 +24,9 @@ CATEGORIAS = [
         "sicop_invitaciones_procedimiento", "sicop_invitaciones_proveedor",
         "sicop_invitados_vs_ofertantes", "sicop_carteles_objetados",
     ]),
+    ("Agenda por fecha (que cierra / que abre)", [
+        "sicop_procedimientos_por_fecha",
+    ]),
     ("Hechos: captacion / ejecucion / entrega", [
         "sicop_fact_requerimiento", "sicop_fact_oferta", "sicop_fact_adjudicacion",
         "sicop_fact_contrato", "sicop_fact_orden", "sicop_fact_recepcion",
@@ -270,6 +273,19 @@ DOCS = {
         "respuesta": "Clasificacion normalizada + factores.",
         "no_usar": ["Es el resumen normalizado de sicop_regimen_evaluacion: usa el que mejor se ajuste."],
         "casos": "Estratificar analisis de competencia por tipo de regimen.",
+    },
+    "sicop_procedimientos_por_fecha": {
+        "para": "Licitaciones por FECHA de apertura/cierre (o de publicacion). Es la tool de la agenda: que cierra hoy, manana, esta semana, el 3 de diciembre o cualquier rango.",
+        "preguntar": "¿Cuantas licitaciones cierran manana y de que instituciones?",
+        "args": '{"fecha": "manana"}',
+        "respuesta": "Total y desglose por dia e institucion; por procedimiento: objeto del cartel, fecha y hora de apertura, dias que faltan, monto estimado con MONTO_CONFIABLE, estado y banderas OBJETADO/RECURRIDO. Incluye el bloque `corte` con la ultima publicacion cargada.",
+        "no_usar": [
+            "No es un listado de adjudicaciones: mide lo que la institucion PIDIO (cartel), no lo que gano un proveedor.",
+            "Un cartel OBJETADO o RECURRIDO trae fecha pero puede correrse: la tool lo marca en ALERTAS, no lo escondas.",
+            "Los montos <= 1 son placeholders de la fuente (MONTO_CONFIABLE=false): no los sumes como presupuesto.",
+            "Si `corte.datos_hasta` es anterior a la fecha pedida, el vacio puede ser rezago de carga, no ausencia de licitacion.",
+        ],
+        "casos": "Decidir a que licitaciones se puede ofertar esta semana; armar el parte diario de aperturas; ver la carga por institucion de un dia.",
     },
     "sicop_tiempos_por_etapa": {
         "para": "Plazos reales entre etapas de un procedimiento (dias publicacion->apertura->adjudicacion->contrato->recepcion).",

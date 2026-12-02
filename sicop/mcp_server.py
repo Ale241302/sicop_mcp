@@ -146,6 +146,10 @@ mcp = MCPServer(
         "TRAMPA CRITICA: 'que licitacion/cartel saco/convocó X' = CARTEL (requerimiento), NO adjudicacion. "
         "Un cartel reciente puede no tener adjudicacion aun (daria 0 en sicop_adjudicaciones aunque existe). "
         "COMO ELEGIR LA TOOL (mapeo intencion -> herramienta): "
+        "- 'que licitaciones cierran/abren/vence hoy, manana, esta semana, el 3 de diciembre' "
+        "  o 'que se publico en <fecha>': usa sicop_procedimientos_por_fecha (fecha en lenguaje "
+        "  natural). Devuelve total, desglose por institucion, objeto, monto con MONTO_CONFIABLE, "
+        "  banderas OBJETADO/RECURRIDO y el bloque corte. NO uses sicop_tiempos_por_etapa para eso. "
         "- 'que licitaciones/carteles saco o convoco [institucion]' (con o sin producto, ej calzado/botas): "
         "  usa sicop_preguntar con la pregunta tal cual; CONFIA en su respuesta (lista procedimientos 2026XE-...). "
         "- 'donde participo/oferto/gano [proveedor]' (en tal institucion/anio): usa sicop_preguntar. "
@@ -185,6 +189,11 @@ mcp = MCPServer(
         "Si la respuesta trae `aviso` de tamano, es COMPLETA pero pesada (no es un recorte). "
         "En busquedas por similitud (kb/productos) `devueltas` es la profundidad K y "
         "`total_candidatos` es el universo: K no es el total. "
+        "NUNCA respondas 'no hay tool', 'la tool no devuelve eso' ni 'no se puede filtrar "
+        "por fecha': el corpus SI tiene el dato y hay una tool para pedirlo. Para fechas de "
+        "apertura/cierre/publicacion usa sicop_procedimientos_por_fecha. Si una tool devuelve "
+        "vacio, revisa el parametro y el bloque `corte.datos_hasta` antes de concluir que no "
+        "hay datos; jamas inventes un conteo. "
         "GESTION DEL SISTEMA: podes AUTO-GESTIONAR la base (diagnosticar, reparar, reconciliar). "
         "Usa sicop_diagnostico para ver que necesita atencion, sicop_verificar_procedimiento para una "
         "licitacion especifica, sicop_reconciliar para huecos por mes, sicop_reparar_mes para reparar un mes. "
@@ -589,6 +598,32 @@ def sicop_procedimientos_familia(familia_unspsc: str, mes: str = "", anio: str =
     return wrap(queries.procedimientos_familia(
         familia_unspsc, mes=mes or None, anio=anio or None,
         institucion=inst or None, limit=limit))
+
+
+@mcp.tool()
+def sicop_procedimientos_por_fecha(fecha: str = "", desde: str = "", hasta: str = "",
+                                   campo: str = "apertura", institucion: str = "",
+                                   estado: str = "", tipo: str = "", texto: str = "",
+                                   limit: int = 0, offset: int = 0) -> dict:
+    """Licitaciones por FECHA de apertura/cierre (o de publicacion): responde
+    'que cierra manana', 'que abre esta semana', 'que se publico en octubre',
+    'cuantas licitaciones vencen el 3 de diciembre'. fecha acepta lenguaje natural:
+    'hoy', 'manana', 'pasado manana', 'esta semana', 'la proxima semana', 'este mes',
+    'el lunes', '3 de diciembre', 'del 3 al 5 de diciembre', '3/12', '2026-12-03',
+    'diciembre 2026'. desde/hasta aceptan 'YYYY-MM-DD' (rango exacto, tienen prioridad).
+    campo: 'apertura' (default; cierre de recepcion de ofertas) o 'publicacion'.
+    texto filtra el OBJETO del cartel con sinonimos ('calzado' trae bota/zapato).
+    Devuelve: total, desglose por dia y por institucion, y por procedimiento el objeto
+    (CARTEL_NM), fecha y hora de apertura, dias que faltan, monto estimado con
+    MONTO_CONFIABLE (los montos <= 1 son placeholders y no se suman), estado, y las
+    banderas OBJETADO/RECURRIDO con su alerta (la apertura puede correrse).
+    Incluye siempre el bloque `corte` (hasta que fecha hay carteles cargados).
+    Nivel: captacion (cartel). Ej: sicop_procedimientos_por_fecha(fecha='manana')"""
+    return wrap(queries.procedimientos_por_fecha(
+        fecha=fecha or None, desde=desde or None, hasta=hasta or None,
+        campo=campo or "apertura", institucion=institucion or None,
+        estado=estado or None, tipo=tipo or None, texto=texto or None,
+        limit=limit, offset=offset))
 
 
 @mcp.tool()
