@@ -1583,7 +1583,8 @@ _VERBOS_AGENDA = (
     "cierra", "cierran", "cierre", "vence", "vencen", "abre", "abren", "apertura",
     "anulacion", "se puede ofertar", "para ofertar", "plazo", "recepcion de ofertas",
     "presentar ofertas", "publico", "publicaron", "publicada", "publicadas",
-    "publicado", "publicados", "salio", "salieron", "convocatoria",
+    "publicado", "publicados", "salio", "salieron", "convocatoria", "saco",
+    "convoco",
 )
 _PALABRAS_FECHA_AGENDA = tuple(_MESES_FECHA) + tuple(_DIAS_SEMANA) + (
     "hoy", "manana", "pasado manana", "ayer", "anteayer", "esta semana",
@@ -1623,7 +1624,8 @@ def _es_consulta_agenda(texto):
 def _campo_agenda(texto):
     """'publicacion' si la pregunta habla de lo publicado; si no, 'apertura'."""
     t = f_norm_py(texto or "")
-    if any(k in t for k in ("public", "salio", "salieron", "convocatoria")):
+    if any(k in t for k in ("public", "salio", "salieron", "convocatoria",
+                            "convoco", "saco")):
         if not any(k in t for k in ("cierra", "cierran", "cierre", "apertura",
                                     "abre", "abren", "vence", "vencen")):
             return "publicacion"

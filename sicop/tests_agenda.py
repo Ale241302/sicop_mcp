@@ -154,6 +154,14 @@ class ConsultaAgendaTest(SimpleTestCase):
         self.assertEqual(queries._campo_agenda("que se publico en octubre"), "publicacion")
         self.assertEqual(queries._campo_agenda("que cierra en octubre"), "apertura")
 
+    def test_lo_que_saco_la_institucion_en_un_mes_es_publicacion(self):
+        # 'cuantas licitaciones saco el ICE en diciembre' = lo publicado ese mes
+        self.assertEqual(
+            queries._campo_agenda("cuantas licitaciones saco el ICE en diciembre"),
+            "publicacion")
+        self.assertTrue(
+            queries._es_consulta_agenda("cuantas licitaciones saco el ICE en diciembre"))
+
 
 class ToolExpuestaTest(SimpleTestCase):
     """La tool debe aparecer en el servidor MCP: nada de 'la tool no existe'."""
