@@ -1672,8 +1672,10 @@ def _clasificar_intencion(texto, ner=None):
         return "BUSCAR_LICITACION"
     # Si se resolvio un PROVEEDOR en el texto, es una pregunta de negocio sobre
     # donde participo/oferto/gano -> BUSCAR_LICITACION, aunque el clasificador de
-    # keywords falle por typos ('licitaaciones', 'haaya', 'participed').
-    if ner.get("proveedor") and nombre in ("GENERAL", "KB", "FICHA_PROVEEDOR"):
+    # keywords falle por typos ('licitaaciones', 'haaya', 'participed'). Excepcion:
+    # si pide explicitamente la ficha/perfil, manda FICHA_PROVEEDOR.
+    if (ner.get("proveedor") and nombre in ("GENERAL", "KB", "FICHA_PROVEEDOR")
+            and not any(k in t for k in ("ficha", "perfil", "cartera"))):
         return "BUSCAR_LICITACION"
     # si las keywords no decidieron (GENERAL o empate debil) -> SEMANTICA: entender
     # lenguaje coloquial ('las botas esas de la electrica', 'que hay de calzado

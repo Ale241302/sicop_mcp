@@ -162,6 +162,15 @@ class ConsultaAgendaTest(SimpleTestCase):
         self.assertTrue(
             queries._es_consulta_agenda("cuantas licitaciones saco el ICE en diciembre"))
 
+    def test_ficha_de_un_proveedor_no_se_desvia_a_busqueda(self):
+        ner = {"cedulas": [], "nro_sicop": None, "familia": None, "institucion": None,
+               "proveedor": {"tipo": "PROVEEDOR", "cedula": "3101111127"},
+               "entidad": {"tipo": "PROVEEDOR", "cedula": "3101111127"}}
+        self.assertEqual(queries._clasificar_intencion("ficha de marluvas", ner),
+                         "FICHA_PROVEEDOR")
+        self.assertEqual(queries._clasificar_intencion("donde oferto marluvas", ner),
+                         "BUSCAR_LICITACION")
+
 
 class ToolExpuestaTest(SimpleTestCase):
     """La tool debe aparecer en el servidor MCP: nada de 'la tool no existe'."""
