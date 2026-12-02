@@ -2802,7 +2802,8 @@ def procedimientos_por_fecha(fecha=None, desde=None, hasta=None, campo="apertura
     filas = []
     for r in detalle:
         confiable, nota = _monto_info(r["monto"])
-        obj = bool(r["en_objetados"])
+        obj = (bool(r["en_objetados"])
+               or f_norm_py(r["stat"] or "").startswith("objetado"))
         rec = bool(r["rec_tipo"])
         grupo = _grupo_estado(r["stat"], obj, rec)
         alertas = []
