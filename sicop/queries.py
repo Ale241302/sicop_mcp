@@ -2726,7 +2726,7 @@ def procedimientos_por_fecha(fecha=None, desde=None, hasta=None, campo="apertura
             w_est.append("f_norm(coalesce(j.stat,'')) IN ('publicado','en recepcion "
                          "de ofertas','en apertura','objetado','apelacion o revocacion')")
         elif est.startswith("objetad"):
-            w_est.append("(j.en_objetados OR f_norm(coalesce(j.stat,'')) LIKE 'objetado%')")
+            w_est.append("(j.en_objetados OR f_norm(coalesce(j.stat,'')) LIKE 'objetado%%')")
         elif est.startswith("recurrid"):
             w_est.append("j.rec_tipo IS NOT NULL")
         else:
@@ -2744,7 +2744,7 @@ def procedimientos_por_fecha(fecha=None, desde=None, hasta=None, campo="apertura
                        sum(j.monto) FILTER (WHERE j.monto > 1) AS monto_ok,
                        count(*) FILTER (WHERE j.monto IS NULL OR j.monto <= 1) AS sin_monto,
                        count(*) FILTER (WHERE j.en_objetados
-                                          OR f_norm(coalesce(j.stat,'')) LIKE 'objetado%') AS objetados
+                                          OR f_norm(coalesce(j.stat,'')) LIKE 'objetado%%') AS objetados
                 FROM j{where_est}
                 GROUP BY 1, 2, 3
                 ORDER BY 1, 4 DESC
